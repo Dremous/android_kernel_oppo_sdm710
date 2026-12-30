@@ -59,6 +59,7 @@ jobs:
 
           COMMON_FLAGS=(
             ARCH=arm64
+            LLVM_IAS=1
             CROSS_COMPILE="$GCC64/bin/aarch64-linux-android-"
             CLANG_TRIPLE=aarch64-linux-gnu-
             CC=clang
