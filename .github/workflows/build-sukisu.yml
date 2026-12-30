@@ -1,0 +1,128 @@
+name: Build SukiSU Nova boot image (OP46B1 22.2)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - sukisu-nova-22.2
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential flex libncurses-dev libssl-dev libelf-dev \
+            zip unzip lz4 cpio rsync python3 python-is-python3 file curl
+
+      - name: Cache toolchains
+        id: cache-toolchains
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/toolchains
+          key: op46b1-toolchains-clang-r536225-gcc49-v1
+
+      - name: Download toolchains
+        if: steps.cache-toolchains.outputs.cache-hit != 'true'
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/toolchains/clang" "$RUNNER_TEMP/toolchains/gcc64"
+          curl -L --retry 5 --retry-delay 3 \
+            -o "$RUNNER_TEMP/clang.tar.gz" \
+            "https://github.com/rankalpha/crdroid_android_prebuilts_clang_host_linux-x86_clang-r536225/archive/refs/heads/15.0.tar.gz"
+          tar -xzf "$RUNNER_TEMP/clang.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/toolchains/clang"
+          curl -L --retry 5 --retry-delay 3 \
+            -o "$RUNNER_TEMP/gcc64.tar.gz" \
+            "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/archive/refs/heads/lineage-19.1.tar.gz"
+          tar -xzf "$RUNNER_TEMP/gcc64.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/toolchains/gcc64"
+          rm -f "$RUNNER_TEMP"/*.tar.gz
+
+      - name: Build kernel
+        run: |
+          set -eux
+          CLANG="$RUNNER_TEMP/toolchains/clang"
+          GCC64="$RUNNER_TEMP/toolchains/gcc64"
+          export PATH="$CLANG/bin:$GCC64/bin:$PATH"
+          "$CLANG/bin/clang" --version
+          "$GCC64/bin/aarch64-linux-android-gcc" --version | head -1
+
+          COMMON_FLAGS=(
+            ARCH=arm64
+            CROSS_COMPILE="$GCC64/bin/aarch64-linux-android-"
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CC=clang
+            HOSTCC="$CLANG/bin/clang"
+            HOSTCXX="$CLANG/bin/clang++"
+            LD="$CLANG/bin/ld.lld"
+            AR="$CLANG/bin/llvm-ar"
+            "HOSTCFLAGS=-I/usr/include -I/usr/include/x86_64-linux-gnu"
+            "HOSTLDFLAGS=-L/usr/lib/x86_64-linux-gnu -L/usr/lib64 -fuse-ld=lld"
+          )
+
+          make O=out "${COMMON_FLAGS[@]}" \
+            vendor/sdm670-perf_defconfig \
+            vendor/oplus/sdm710-common.config \
+            vendor/oplus/OP46B1.config
+
+          echo "===== Final kernel config checks ====="
+          grep -E 'CONFIG_KSU|CONFIG_KSU_TAMPER_SYSCALL_TABLE|CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_KALLSYMS' out/.config
+
+          make -j"$(nproc)" O=out "${COMMON_FLAGS[@]}" Image
+
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 '^Linux version '
+
+      - name: Repack official 22.2 boot.img with new kernel
+        run: |
+          set -eux
+          mkdir -p boot_unpacked tools
+          curl -L --retry 5 --retry-delay 3 \
+            -o boot-orig.img \
+            "https://github.com/OP46B1-Dev/releases/releases/download/lineage-22.2-20261110-UNOFFICIAL/boot.img"
+          curl -L --retry 5 --retry-delay 3 \
+            -o tools/unpack_bootimg.py \
+            "https://raw.githubusercontent.com/LineageOS/android_system_tools_mkbootimg/lineage-22.2/unpack_bootimg.py"
+          curl -L --retry 5 --retry-delay 3 \
+            -o tools/mkbootimg.py \
+            "https://raw.githubusercontent.com/LineageOS/android_system_tools_mkbootimg/lineage-22.2/mkbootimg.py"
+
+          mapfile -d '' -t mkboot_args < <(python3 tools/unpack_bootimg.py \
+            --boot_img boot-orig.img --out boot_unpacked --format mkbootimg -0)
+
+          for i in "${!mkboot_args[@]}"; do
+            if [ "${mkboot_args[$i]}" = "--kernel" ]; then
+              mkboot_args[$((i + 1))]="out/arch/arm64/boot/Image"
+            fi
+          done
+
+          python3 tools/mkbootimg.py "${mkboot_args[@]}" --output boot-sukisu-22.2.img
+
+          # Pad to the original 64 MiB boot partition size.
+          truncate -s 67108864 boot-sukisu-22.2.img
+
+          echo "===== Output image ====="
+          ls -lh boot-sukisu-22.2.img
+          strings boot-sukisu-22.2.img | grep -m1 '^Linux version '
+          sha256sum boot-sukisu-22.2.img | tee boot-sukisu-22.2.img.sha256
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-sukisu-22.2
+          path: |
+            boot-sukisu-22.2.img
+            boot-sukisu-22.2.img.sha256
+            out/.config
+            out/arch/arm64/boot/Image
+          if-no-files-found: error
