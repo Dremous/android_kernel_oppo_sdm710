@@ -31,7 +31,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/toolchains
-          key: op46b1-toolchains-clang-r536225-gcc49-v1
+          key: op46b1-toolchains-clang-r536225-gcc49-v2
 
       - name: Download toolchains
         if: steps.cache-toolchains.outputs.cache-hit != 'true'
@@ -40,8 +40,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/toolchains/clang" "$RUNNER_TEMP/toolchains/gcc64"
           curl -L --retry 5 --retry-delay 3 \
             -o "$RUNNER_TEMP/clang.tar.gz" \
-            "https://github.com/rankalpha/crdroid_android_prebuilts_clang_host_linux-x86_clang-r536225/archive/refs/heads/15.0.tar.gz"
-          tar -xzf "$RUNNER_TEMP/clang.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/toolchains/clang"
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r536225.tar.gz"
+          tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/toolchains/clang"
           curl -L --retry 5 --retry-delay 3 \
             -o "$RUNNER_TEMP/gcc64.tar.gz" \
             "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/archive/refs/heads/lineage-19.1.tar.gz"
