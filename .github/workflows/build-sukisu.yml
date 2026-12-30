@@ -100,7 +100,22 @@ jobs:
             vendor/oplus/OP46B1.config
 
           echo "===== Final kernel config checks ====="
-          grep -E 'CONFIG_KSU|CONFIG_KSU_TAMPER_SYSCALL_TABLE|CONFIG_KPM|CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_KALLSYMS' out/.config
+          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KPM|CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_KALLSYMS' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_INLINE_HOOK=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MOUNT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_KSTAT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_MAP=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_OPEN_REDIRECT=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_UNAME=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y$' out/.config
+          grep -q '^# CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER is not set$' out/.config
+          if grep -q '^CONFIG_KSU_TAMPER_SYSCALL_TABLE=y$' out/.config; then
+            echo 'ERROR: CONFIG_KSU_TAMPER_SYSCALL_TABLE conflicts with SUSFS inline hooks'
+            exit 1
+          fi
 
           make -j"$(nproc)" O=out "${COMMON_FLAGS[@]}" Image
 
@@ -108,6 +123,15 @@ jobs:
           strings out/arch/arm64/boot/Image | grep -m1 '^Linux version '
           strings out/arch/arm64/boot/Image | grep -Fq 'Linux version 4.9.337-perf-gb346d86419ad ' \
             || { echo 'ERROR: UTS_RELEASE does not match official 22.2 kernel release'; exit 1; }
+          nm out/vmlinux | grep -q ' susfs_show_version$' \
+            || { echo 'ERROR: SUSFS v2.3.0 symbols were not linked into vmlinux'; exit 1; }
+          nm out/vmlinux | grep -q ' susfs_init$' \
+            || { echo 'ERROR: SUSFS init hook was not linked into vmlinux'; exit 1; }
+          {
+            echo 'SUSFS_VERSION=v2.3.0'
+            grep -E '^CONFIG_KSU_SUSFS|^# CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' out/.config
+            nm out/vmlinux | grep -E ' (susfs_init|susfs_show_version|susfs_handle_reboot|ksu_handle_sys_reboot)$' || true
+          } | tee susfs-info.txt
 
       - name: Apply KernelPatch KPM patch
         run: |
@@ -167,23 +191,24 @@ jobs:
             fi
           done
 
-          python3 tools/mkbootimg.py "${mkboot_args[@]}" --output boot-sukisu-kpm-22.2.img
+          python3 tools/mkbootimg.py "${mkboot_args[@]}" --output boot-sukisu-kpm-susfs-22.2.img
 
           # Pad to the original 64 MiB boot partition size.
-          truncate -s 67108864 boot-sukisu-kpm-22.2.img
+          truncate -s 67108864 boot-sukisu-kpm-susfs-22.2.img
 
           echo "===== Output image ====="
-          ls -lh boot-sukisu-kpm-22.2.img
-          strings boot-sukisu-kpm-22.2.img | grep -m1 '^Linux version '
-          sha256sum boot-sukisu-kpm-22.2.img | tee boot-sukisu-kpm-22.2.img.sha256
+          ls -lh boot-sukisu-kpm-susfs-22.2.img
+          strings boot-sukisu-kpm-susfs-22.2.img | grep -m1 '^Linux version '
+          sha256sum boot-sukisu-kpm-susfs-22.2.img | tee boot-sukisu-kpm-susfs-22.2.img.sha256
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: boot-sukisu-kpm-22.2
+          name: boot-sukisu-kpm-susfs-22.2
           path: |
-            boot-sukisu-kpm-22.2.img
-            boot-sukisu-kpm-22.2.img.sha256
+            boot-sukisu-kpm-susfs-22.2.img
+            boot-sukisu-kpm-susfs-22.2.img.sha256
             kpm-info.txt
             kpimg-info.txt
+            susfs-info.txt
           if-no-files-found: error
