@@ -7,6 +7,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/kernel.h>
+#include <linux/version.h>
 #ifdef CONFIG_ARM64
 #include <asm/ptrace.h>
 #endif
@@ -30,9 +31,17 @@ long __nocfi sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long
     handler_t fn = READ_ONCE(handler);
 
     if (!fn) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
+        /* Linux 4.9 arm64 has no __arm64_sys_* wrappers; the syscall table
+         * calls sys_truncate(path, length) directly. KernelPatch installs its
+         * legacy hook_wrap2 trampoline on this symbol. */
+        fn = (handler_t)find_kernel_symbol_exact("sys_truncate");
+        if (!fn) fn = (handler_t)find_kernel_symbol_exact("SyS_truncate");
+#else
         fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate");
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi_jt");
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi");
+#endif
         if (!fn) return -EOPNOTSUPP;
         WRITE_ONCE(handler, fn);
     }

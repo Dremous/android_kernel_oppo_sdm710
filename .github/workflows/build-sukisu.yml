@@ -48,6 +48,27 @@ jobs:
           tar -xzf "$RUNNER_TEMP/gcc64.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/toolchains/gcc64"
           rm -f "$RUNNER_TEMP"/*.tar.gz
 
+      - name: Cache kpimg ARM toolchain
+        id: cache-kpimg-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/toolchains/kpimg-gcc
+          key: kpimg-arm-gnu-toolchain-12.2.rel1-v1
+
+      - name: Download kpimg ARM toolchain
+        if: steps.cache-kpimg-toolchain.outputs.cache-hit != 'true'
+        run: |
+          set -eux
+          rm -rf "$RUNNER_TEMP/toolchains/kpimg-gcc"
+          mkdir -p "$RUNNER_TEMP/toolchains/kpimg-gcc"
+          curl -L --retry 5 --retry-delay 3 \
+            -o "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz" \
+            "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz"
+          tar -xJf "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz" \
+            --strip-components=1 -C "$RUNNER_TEMP/toolchains/kpimg-gcc"
+          rm -f "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz"
+          "$RUNNER_TEMP/toolchains/kpimg-gcc/bin/aarch64-none-elf-gcc" --version | head -1
+
       - name: Build kernel
         run: |
           set -eux
@@ -92,13 +113,29 @@ jobs:
         run: |
           set -eux
           SUKISU_PATCH_COMMIT=4ee085a39e3c95e44c9cac7af040e83bf926e6fa
+          KPIMG_COMMIT=1c5b608916357ac86a94cc736e235db1fac4a29d
           curl -L --retry 5 --retry-delay 3 \
             -o kptools-linux \
             "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU_patch/${SUKISU_PATCH_COMMIT}/kpm/kptools-linux"
-          curl -L --retry 5 --retry-delay 3 \
-            -o kpimg \
-            "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU_patch/${SUKISU_PATCH_COMMIT}/kpm/kpimg"
           chmod +x kptools-linux
+
+          # Build kpimg from the SukiSU-Nova KernelPatch fork (it carries the
+          # SukiSU KPM supercall code absent from the prebuilt SukiSU_patch kpimg).
+          rm -rf kpimg-src
+          git init kpimg-src
+          git -C kpimg-src remote add origin https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git
+          git -C kpimg-src fetch --depth 1 origin "${KPIMG_COMMIT}"
+          git -C kpimg-src checkout --detach FETCH_HEAD
+          git -C kpimg-src apply "$GITHUB_WORKSPACE/patches/kpimg-4.9-supercall.patch"
+
+          TARGET_COMPILE="$RUNNER_TEMP/toolchains/kpimg-gcc/bin/aarch64-none-elf-" \
+            ANDROID=1 make -C kpimg-src/kernel -j"$(nproc)" kpimg
+          cp kpimg-src/kernel/kpimg ./kpimg
+          ls -lh kpimg
+          ./kptools-linux -l -k kpimg | tee kpimg-info.txt
+          strings kpimg | grep -Fq 'sukisu_kpm_supercall_install' \
+            || { echo 'ERROR: kpimg lacks SukiSU KPM supercall code'; exit 1; }
+
           ./kptools-linux -p -s 123 -i out/arch/arm64/boot/Image -k kpimg -o out/arch/arm64/boot/oImage
           test -f out/arch/arm64/boot/oImage
           mv -f out/arch/arm64/boot/oImage out/arch/arm64/boot/Image
@@ -148,4 +185,5 @@ jobs:
             boot-sukisu-kpm-22.2.img
             boot-sukisu-kpm-22.2.img.sha256
             kpm-info.txt
+            kpimg-info.txt
           if-no-files-found: error

@@ -1,0 +1,72 @@
+diff --git a/kernel/patch/sukisu/sukisu.c b/kernel/patch/sukisu/sukisu.c
+index 3f5bde9..6040ab1 100644
+--- a/kernel/patch/sukisu/sukisu.c
++++ b/kernel/patch/sukisu/sukisu.c
+@@ -10,6 +10,7 @@
+ #include <linux/string.h>
+ #include <linux/rculist.h>
+ #include <linux/rcupdate.h>
++#include <asm/current.h>
+ 
+ static long list_snapshot(char *buf, int capacity)
+ {
+@@ -112,20 +113,57 @@ static void before_supercall(hook_fargs1_t *args, void *udata)
+                          regs->regs[4], regs->regs[5]);
+ }
+ 
++/* Linux <= 4.16 arm64 has no __arm64_sys_* pt_regs wrappers: the syscall
++ * table calls sys_truncate(path, length) directly with two user arguments.
++ * Keep hook_wrap2 so both original arguments are preserved for EL0 callers.
++ * Only treat arg0 as our synthetic pt_regs when it points into the current
++ * task's kernel stack; user path pointers pass straight through. */
++static void before_supercall_legacy(hook_fargs2_t *args, void *udata)
++{
++    unsigned long stack_base = (unsigned long)get_current_stack();
++    unsigned long stack_top = (unsigned long)end_of_stack(current);
++    unsigned long arg0 = (unsigned long)args->arg0;
++    struct pt_regs *regs;
++    (void)udata;
++
++    if (!stack_base || !stack_top || stack_top <= stack_base) return;
++    if (arg0 < stack_base || arg0 + sizeof(struct pt_regs) > stack_top) return;
++    regs = (struct pt_regs *)arg0;
++    if (processor_mode(regs) != PSR_MODE_EL1h) return;
++    if (regs->regs[0] != SUKISU_KPM_SUPERCALL_MAGIC) return;
++    args->skip_origin = 1;
++    args->ret = -EPROTO;
++    if (regs->regs[6] != SUKISU_KPM_SUPERCALL_MAGIC2 ||
++        regs->regs[7] != SUKISU_KPM_SUPERCALL_MAGIC3 ||
++        regs->regs[8] != SUKISU_KPM_ABI_VERSION) return;
++    for (int i = 9; i < 31; i++) {
++        if (regs->regs[i]) return;
++    }
++    args->ret = dispatch(regs->regs[1], regs->regs[2], regs->regs[3],
++                         regs->regs[4], regs->regs[5]);
++}
++
+ int sukisu_kpm_supercall_install(void)
+ {
+     static int installed;
+     int rc;
+     unsigned long addr;
+     if (installed) return 0;
+-    if (!has_syscall_wrapper) return -EOPNOTSUPP;
+     /* Hook the handler itself: a kernel direct call never enters invoke_syscall
+      * or the global EL0 dispatcher. Prefer inline over the syscall table. */
+     addr = kallsyms_lookup_name("__arm64_sys_truncate");
+     if (!addr) addr = kallsyms_lookup_name("__arm64_sys_truncate.cfi_jt");
+     if (!addr) addr = kallsyms_lookup_name("__arm64_sys_truncate.cfi");
++    if (addr) {
++        rc = hook_wrap1((void *)addr, before_supercall, 0, 0);
++        if (!rc) installed = 1;
++        return rc;
++    }
++    /* Linux 4.9 (and <= 4.16) arm64: sys_truncate(path, length). */
++    addr = kallsyms_lookup_name("sys_truncate");
++    if (!addr) addr = kallsyms_lookup_name("SyS_truncate");
+     if (!addr) return -ENOENT;
+-    rc = hook_wrap1((void *)addr, before_supercall, 0, 0);
++    rc = hook_wrap2((void *)addr, before_supercall_legacy, 0, 0);
+     if (!rc) installed = 1;
+     return rc;
+ }
