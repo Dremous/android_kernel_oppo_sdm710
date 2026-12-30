@@ -240,6 +240,7 @@ void susfs_show_version(void __user **user_info);
 void susfs_start_sdcard_monitor_fn(void);
 
 int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed);
+int susfs_add_sus_type(const char *secctx, u32 type_value);
 
 /* susfs_init */
 void susfs_init(void);

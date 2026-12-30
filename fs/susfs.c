@@ -1569,6 +1569,11 @@ void susfs_init(void) {\
 int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed) {
 	return 0;
 }
+int susfs_add_sus_type(const char *secctx, u32 type_value) {
+	/* SUSFS v2.4.0 sepolicy hook; no sus_type consumer exists in the 4.9 v2.3.0 port. */
+	return 0;
+}
+
 
 /* No module exit is needed becuase it should never be a loadable kernel module */
 //void __init susfs_exit(void)
