@@ -54,6 +54,7 @@ jobs:
           CLANG="$RUNNER_TEMP/toolchains/clang"
           GCC64="$RUNNER_TEMP/toolchains/gcc64"
           export PATH="$CLANG/bin:$GCC64/bin:$PATH"
+          export LOCALVERSION=
           "$CLANG/bin/clang" --version
           "$GCC64/bin/aarch64-linux-android-gcc" --version | head -1
 
@@ -73,6 +74,7 @@ jobs:
 
           make O=out "${COMMON_FLAGS[@]}" \
             vendor/sdm670-perf_defconfig \
+            vendor/debugfs.config \
             vendor/oplus/sdm710-common.config \
             vendor/oplus/OP46B1.config
 
@@ -83,6 +85,8 @@ jobs:
 
           ls -lh out/arch/arm64/boot/Image
           strings out/arch/arm64/boot/Image | grep -m1 '^Linux version '
+          strings out/arch/arm64/boot/Image | grep -Fq 'Linux version 4.9.337-perf-gb346d86419ad ' \
+            || { echo 'ERROR: UTS_RELEASE does not match official 22.2 kernel release'; exit 1; }
 
       - name: Repack official 22.2 boot.img with new kernel
         run: |
@@ -92,11 +96,9 @@ jobs:
             -o boot-orig.img \
             "https://github.com/OP46B1-Dev/releases/releases/download/lineage-22.2-20261110-UNOFFICIAL/boot.img"
           curl -L --retry 5 --retry-delay 3 \
-            -o tools/unpack_bootimg.py \
-            "https://raw.githubusercontent.com/LineageOS/android_system_tools_mkbootimg/lineage-22.2/unpack_bootimg.py"
-          curl -L --retry 5 --retry-delay 3 \
-            -o tools/mkbootimg.py \
-            "https://raw.githubusercontent.com/LineageOS/android_system_tools_mkbootimg/lineage-22.2/mkbootimg.py"
+            -o mkbootimg.tar.gz \
+            "https://github.com/LineageOS/android_system_tools_mkbootimg/archive/refs/heads/lineage-22.2.tar.gz"
+          tar -xzf mkbootimg.tar.gz --strip-components=1 -C tools
 
           mapfile -d '' -t mkboot_args < <(python3 tools/unpack_bootimg.py \
             --boot_img boot-orig.img --out boot_unpacked --format mkbootimg -0)
