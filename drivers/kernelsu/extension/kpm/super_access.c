@@ -153,7 +153,9 @@ DEFINE_MEMBER(task_struct, parent)
 DEFINE_MEMBER(task_struct, group_leader)
 DEFINE_MEMBER(task_struct, mm)
 DEFINE_MEMBER(task_struct, active_mm)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
 DEFINE_MEMBER(task_struct, thread_pid)
+#endif
 DEFINE_MEMBER(task_struct, files)
 DEFINE_MEMBER(task_struct, seccomp)
 #ifdef CONFIG_THREAD_INFO_IN_TASK
@@ -163,7 +165,9 @@ DEFINE_MEMBER(task_struct, thread_info)
 DEFINE_MEMBER(task_struct, cgroups)
 #endif
 #ifdef CONFIG_SECURITY
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
 DEFINE_MEMBER(task_struct, security)
+#endif
 #endif
 DEFINE_MEMBER(task_struct, thread)
 DYNAMIC_STRUCT_END(task_struct)
