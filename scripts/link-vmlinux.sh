@@ -188,7 +188,22 @@ kallsyms()
 	fi
 
 	if [ -n "${CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS}" ]; then
-		kallsymopt="${kallsymopt} --ksu-susfs-symbol-hide"
+		local ksu_symlist="${objtree}/.tmp_ksu_susfs_symbols"
+		local ksu_obj="${objtree}/drivers/kernelsu/built-in.o"
+
+		if [ ! -f "${ksu_obj}" ]; then
+			ksu_obj="${objtree}/drivers/kernelsu/kernelsu.o"
+		fi
+		if [ ! -f "${ksu_obj}" ]; then
+			echo >&2 "ERROR: missing KSU object for symbol hiding"
+			exit 1
+		fi
+		${NM} -n "${ksu_obj}" | awk 'NF >= 3 { print $3 }' | sort -u > "${ksu_symlist}"
+		if [ ! -s "${ksu_symlist}" ]; then
+			echo >&2 "ERROR: empty KSU symbol list generated from ${ksu_obj}"
+			exit 1
+		fi
+		kallsymopt="${kallsymopt} --ksu-susfs-symbol-hide --ksu-susfs-symbol-list=${ksu_symlist}"
 	fi
 
 	if [ -n "${CONFIG_KALLSYMS_ABSOLUTE_PERCPU}" ]; then
