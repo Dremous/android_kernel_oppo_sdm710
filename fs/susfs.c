@@ -518,9 +518,9 @@ __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
 /*****************************************/
 /* sus_path uid filter (bitmap)          */
 /*****************************************/
-/* The uids of the apps that are denied to see the added sus paths.
- * Other uids within the app uid range (10000 - 19999) are still able
- * to see all added sus paths.
+/* The uids of the apps that are allowed to see the added sus paths.
+ * Other uids within the app uid range (10000 - 19999) are denied
+ * access to all added sus paths.
  * Effective only on process with uid >= 10000
  */
 struct susfs_sus_path_uid_filter_bitmap {
