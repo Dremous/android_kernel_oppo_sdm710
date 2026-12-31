@@ -1706,23 +1706,22 @@ retry:
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	dentry = lookup_real(base->d_inode, dentry, flags);
 
-	if (unlikely(dentry) && !IS_ERR(dentry) && dentry->d_inode && !found_sus_path && susfs_is_inode_sus_path(dentry->d_inode)) {
-		bool is_fuse = dentry->d_inode->i_sb->s_magic == FUSE_SUPER_MAGIC;
-
-		if (d_in_lookup(dentry))
-			d_lookup_done(dentry);
-		if (!(flags & LOOKUP_RCU))
+	if (unlikely(dentry) && !IS_ERR(dentry) && dentry->d_inode) {
+		if (found_sus_path) {
 			dput(dentry);
-		// - Just in case if an user app has been granted full file access and
-		//   it is trying to find the fuse sus path with the create flag, then
-		//   at least we can prevent the fake qstr file from from being created,
-		//   although it is futile to do this, it is better than doing nothing.
-		if (is_fuse &&
-			(flags & (LOOKUP_CREATE | LOOKUP_EXCL)))
-			return ERR_PTR(-EACCES);
-		dentry = d_alloc(base, &susfs_fake_qstr_name);
-		found_sus_path = true;
-		goto retry;
+			return ERR_PTR(-ENOENT);
+		}
+		if (susfs_is_inode_sus_path(dentry->d_inode)) {
+			if (d_in_lookup(dentry))
+				d_lookup_done(dentry);
+			dput(dentry);
+			/* Never let a hidden path enter the create path with the fake qstr. */
+			if (flags & (LOOKUP_CREATE | LOOKUP_EXCL))
+				return ERR_PTR(-EACCES);
+			dentry = d_alloc(base, &susfs_fake_qstr_name);
+			found_sus_path = true;
+			goto retry;
+		}
 	}
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 
@@ -1871,6 +1870,13 @@ retry:
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (IS_ERR(dentry))
 		goto out;
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	if (found_sus_path && dentry->d_inode) {
+		dput(dentry);
+		dentry = ERR_PTR(-ENOENT);
+		goto out;
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (unlikely(!d_in_lookup(dentry))) {
 		if ((dentry->d_flags & DCACHE_OP_REVALIDATE) &&
 		    !(flags & LOOKUP_NO_REVAL)) {
@@ -1905,8 +1911,7 @@ retry:
 	{
 		if (d_in_lookup(dentry))
 			d_lookup_done(dentry);
-		if (!(flags & LOOKUP_RCU))
-			dput(dentry);
+		dput(dentry);
 		dentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &wq);
 		found_sus_path = true;
 		goto retry;
@@ -3408,6 +3413,8 @@ static int lookup_open(struct nameidata *nd, struct path *path,
 		dentry = NULL;
 		found_sus_path = true;
 	}
+	if (found_sus_path && (open_flag & O_CREAT))
+		return -EACCES;
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	for (;;) {
 		if (!dentry) {
@@ -3440,6 +3447,12 @@ skip_orig_flow:
 		dentry = NULL;
 	}
 	if (dentry->d_inode) {
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+		if (found_sus_path) {
+			dput(dentry);
+			return -ENOENT;
+		}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 		/* Cached positive dentry: will open in f_op->open */
 		goto out_no_open;
 	}
@@ -3501,6 +3514,13 @@ no_open:
 			dentry = res;
 		}
 	}
+
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	if (dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {
+		dput(dentry);
+		return (open_flag & O_CREAT) ? -EACCES : -ENOENT;
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 
 	/* Negative dentry, just create the file */
 	if (!dentry->d_inode && (open_flag & O_CREAT)) {
