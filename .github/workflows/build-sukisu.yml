@@ -174,12 +174,17 @@ jobs:
         run: |
           set -eux
           mkdir -p boot_unpacked tools
-          curl -L --retry 5 --retry-delay 3 \
-            -o boot-orig.img \
-            "https://github.com/OP46B1-Dev/releases/releases/download/lineage-22.2-20261110-UNOFFICIAL/boot.img"
-          curl -L --retry 5 --retry-delay 3 \
+          BOOT_IMG_URL="https://github.com/OP46B1-Dev/releases/releases/download/lineage-22.2-20261110-UNOFFICIAL/boot.img"
+          BOOT_IMG_SHA256="584c0a79b38e656291e2b82e14aa4a99df80e417975fb1600fc3e36982f94719"
+          MKBOOTIMG_COMMIT="68697756a3ad6a2f123534b21ad55b9d4a97f0b5"
+          MKBOOTIMG_SHA256="f5340c5064ea44d8071115f21e30da36206c15530f7c513ab2841cf734c470d1"
+          curl -L --fail --retry 5 --retry-delay 3 \
+            -o boot-orig.img "$BOOT_IMG_URL"
+          echo "${BOOT_IMG_SHA256}  boot-orig.img" | sha256sum -c -
+          curl -L --fail --retry 5 --retry-delay 3 \
             -o mkbootimg.tar.gz \
-            "https://github.com/LineageOS/android_system_tools_mkbootimg/archive/refs/heads/lineage-22.2.tar.gz"
+            "https://github.com/LineageOS/android_system_tools_mkbootimg/archive/${MKBOOTIMG_COMMIT}.tar.gz"
+          echo "${MKBOOTIMG_SHA256}  mkbootimg.tar.gz" | sha256sum -c -
           tar -xzf mkbootimg.tar.gz --strip-components=1 -C tools
 
           mapfile -d '' -t mkboot_args < <(python3 tools/unpack_bootimg.py \
@@ -193,8 +198,14 @@ jobs:
 
           python3 tools/mkbootimg.py "${mkboot_args[@]}" --output boot-sukisu-kpm-susfs-22.2.img
 
-          # Pad to the original 64 MiB boot partition size.
-          truncate -s 67108864 boot-sukisu-kpm-susfs-22.2.img
+          # Pad to the original 64 MiB boot partition size, but never truncate silently.
+          BOOT_PARTITION_SIZE=67108864
+          BOOT_IMG_SIZE=$(stat -c '%s' boot-sukisu-kpm-susfs-22.2.img)
+          if [ "${BOOT_IMG_SIZE}" -gt "${BOOT_PARTITION_SIZE}" ]; then
+            echo "ERROR: boot image (${BOOT_IMG_SIZE} bytes) exceeds 64 MiB boot partition"
+            exit 1
+          fi
+          truncate -s "${BOOT_PARTITION_SIZE}" boot-sukisu-kpm-susfs-22.2.img
 
           echo "===== Output image ====="
           ls -lh boot-sukisu-kpm-susfs-22.2.img
