@@ -1026,6 +1026,8 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
 			new_entry->info.spoofed_size = d_backing_inode(path.dentry)->i_size;
 
 		new_entry->is_fuse = true;
+		new_entry->target_ino = fi->inode.i_ino;
+		new_entry->info.target_ino = fi->inode.i_ino;
 		new_entry->target_dev = fi->inode.i_sb->s_dev;
 		new_entry->spoofed_mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount(path.mnt));
 		no_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);
@@ -1051,6 +1053,8 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
 		new_entry->info.spoofed_size = d_backing_inode(path.dentry)->i_size;
 
 	new_entry->is_fuse = false;
+	new_entry->target_ino = inode->i_ino;
+	new_entry->info.target_ino = inode->i_ino;
 	new_entry->target_dev = inode->i_sb->s_dev;
 	new_entry->spoofed_mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount(path.mnt));
 	no_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);
@@ -1079,6 +1083,7 @@ void susfs_add_sus_kstat(void __user **user_info) {
 	struct st_susfs_sus_kstat info = {0};
 	struct st_susfs_sus_kstat_hlist *new_entry, *tmp_entry;
 	struct hlist_node *tmp_hlist_node;
+	int bkt;
 
 	if (copy_from_user(&info, (struct st_susfs_sus_kstat __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
@@ -1112,7 +1117,7 @@ void susfs_add_sus_kstat(void __user **user_info) {
 
 	// statically or not, check for duplicated entry, and remove it first if so
 	mutex_lock(&susfs_mutex_lock_sus_kstat);
-	hash_for_each_possible_safe(SUS_KSTAT_HLIST, tmp_entry, tmp_hlist_node, node, info.target_ino) {
+	hash_for_each_safe(SUS_KSTAT_HLIST, bkt, tmp_hlist_node, tmp_entry, node) {
 		if (!strcmp(tmp_entry->info.target_pathname, info.target_pathname)) {
 			info.err = susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry, false);
 			if (info.err) {
@@ -1142,7 +1147,7 @@ void susfs_add_sus_kstat(void __user **user_info) {
 					new_entry->info.spoofed_blksize, new_entry->info.spoofed_blocks, new_entry->spoofed_mnt_id);
 #endif
 			hash_del_rcu(&tmp_entry->node);
-			hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);
+			hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, new_entry->target_ino);
 			mutex_unlock(&susfs_mutex_lock_sus_kstat);
 			synchronize_rcu();
 			kfree(tmp_entry);
@@ -1180,7 +1185,7 @@ void susfs_add_sus_kstat(void __user **user_info) {
 			new_entry->info.spoofed_atime_tv_nsec, new_entry->info.spoofed_mtime_tv_nsec, new_entry->info.spoofed_ctime_tv_nsec,
 			new_entry->info.spoofed_blksize, new_entry->info.spoofed_blocks, new_entry->spoofed_mnt_id);
 #endif
-	hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);
+	hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, new_entry->target_ino);
 	mutex_unlock(&susfs_mutex_lock_sus_kstat);
 	info.err = 0;
 out_copy_to_user:
@@ -1222,8 +1227,6 @@ void susfs_update_sus_kstat(void __user **user_info) {
 	hash_for_each_safe(SUS_KSTAT_HLIST, bkt, tmp_hlist_node, tmp_entry, node) {
 		if (!strcmp(tmp_entry->info.target_pathname, info.target_pathname)) {
 			memcpy(&new_entry->info, &tmp_entry->info, sizeof(tmp_entry->info));
-			new_entry->info.target_ino = info.target_ino;
-			new_entry->target_ino = info.target_ino;
 			new_entry->is_fuse = tmp_entry->is_fuse;
 			info.err = susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry, true);
 			if (info.err) {
@@ -1234,7 +1237,7 @@ void susfs_update_sus_kstat(void __user **user_info) {
 			SUSFS_LOGI("updating target_ino from '%lu' to '%lu' for pathname: '%s' in SUS_KSTAT_HLIST\n",
 					tmp_entry->target_ino, new_entry->target_ino, new_entry->info.target_pathname);
 			hash_del_rcu(&tmp_entry->node);
-			hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);
+			hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, new_entry->target_ino);
 			mutex_unlock(&susfs_mutex_lock_sus_kstat);
 			synchronize_rcu();
 			kfree(tmp_entry);
@@ -1648,11 +1651,11 @@ void susfs_add_open_redirect(void __user **user_info) {
 	struct st_susfs_open_redirect info = {0};
 	struct st_susfs_open_redirect_hlist *new_entry_target, *new_entry_redirected, *tmp_entry_target, *tmp_entry_redirected;
 	struct hlist_node *tmp_hlist_node;
+	int bkt;
 	struct path target_path, redirected_path;
 	struct inode *target_inode, *redirected_inode;
 	bool is_first_dup_found = false;
 	bool is_second_dup_found = false;
-	unsigned long old_redirected_ino = 0;
 	dev_t old_redirected_dev = 0;
 	char old_target_pathname[SUSFS_MAX_LEN_PATHNAME];
 
@@ -1766,7 +1769,7 @@ void susfs_add_open_redirect(void __user **user_info) {
 
 	// check for existing entries, delete it first if so
 	mutex_lock(&susfs_mutex_lock_open_redirect);
-	hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_target, tmp_hlist_node, node, target_inode->i_ino) {
+	hash_for_each_safe(OPEN_REDIRECT_HLIST, bkt, tmp_hlist_node, tmp_entry_target, node) {
 		if (!strcmp(tmp_entry_target->info.target_pathname, info.target_pathname)) {
 			if (tmp_entry_target->reversed_lookup_only) {
 				SUSFS_LOGE("duplicated '%s' cannot be removed/added because it is used for reversed lookup only\n", info.target_pathname);
@@ -1777,7 +1780,6 @@ void susfs_add_open_redirect(void __user **user_info) {
 				goto out_path_put_target_path;
 			}
 			is_first_dup_found = true;
-			old_redirected_ino = tmp_entry_target->redirected_ino;
 			old_redirected_dev = tmp_entry_target->redirected_dev;
 			strscpy(old_target_pathname, tmp_entry_target->info.target_pathname,
 				sizeof(old_target_pathname));
@@ -1787,7 +1789,7 @@ void susfs_add_open_redirect(void __user **user_info) {
 	}
 
 	if (is_first_dup_found) {
-		hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, old_redirected_ino) {
+		hash_for_each_safe(OPEN_REDIRECT_HLIST, bkt, tmp_hlist_node, tmp_entry_redirected, node) {
 			if (tmp_entry_redirected->reversed_lookup_only &&
 			    tmp_entry_redirected->target_dev == old_redirected_dev &&
 			    !strcmp(tmp_entry_redirected->info.redirected_pathname, old_target_pathname)) {
