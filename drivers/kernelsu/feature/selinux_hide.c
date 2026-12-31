@@ -58,7 +58,7 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 		return 0;
 
 	char *str = (char *)value;
-	if (!str || !str[0])
+	if (!str || !str[0] || size < 2)
 		return 0;
 
 	if (!ksu_should_destroy_context(str, size))
@@ -95,24 +95,12 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 		return 0;
 
 	char *str = (char *)value;
-	if (!str || !str[0])
+	if (!str || !str[0] || size < 2)
 		return 0;
 
 	if (!ksu_should_destroy_context(str, size))
 		return 0;
 
- // this is wrong, this just fucks up ratelimit, rethink later, also better to catch in userspace
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 5, 0) && defined(CONFIG_AUDIT)
-	for (int i = 0; i < 16; i++) {
-		struct audit_buffer *ab = audit_log_start(audit_context(), GFP_ATOMIC, AUDIT_SELINUX_ERR);
-		if (!i) {
-			audit_log_format(ab, "op=setxattr invalid_context=");
-			audit_log_n_untrustedstring(ab, str, size);
-		} else
-			audit_log_format(ab, "");
-		audit_log_end(ab);
-	}
-#endif
 	// destroy
 	pr_info("selinux_hide: inode_setxattr: destroy: %.*s\n", size, str);
 	str[1] = ';';
@@ -224,7 +212,12 @@ extern struct selinux_state selinux_state;
 static struct page *ksu_fake_status_page __read_mostly = nullptr;
 static int ksu_prepare_fake_status_page()
 {
-	struct page *real_page = ksu_selinux_kernel_status_page();
+	struct page *real_page;
+
+	if (ksu_fake_status_page)
+		return 0;
+
+	real_page = ksu_selinux_kernel_status_page();
 	if (!real_page)
 		return -ENOMEM;
 
@@ -288,8 +281,10 @@ void initialize_fake_status(void)
 	if (fake_status)
 		return;
 
-	if (!ksu_prepare_fake_status_page())
-		fake_status = ksu_fake_status_page;
+	if (!ksu_fake_status_page && ksu_prepare_fake_status_page())
+		return;
+
+	fake_status = ksu_fake_status_page;
 }
 #endif // CONFIG_KSU_SUSFS
 
