@@ -1345,34 +1345,45 @@ out_spoof_kstat:
 	rcu_read_unlock();
 }
 
-void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, unsigned long *out_ino) {
-	struct st_susfs_sus_kstat_hlist *entry = NULL;
+static bool susfs_get_sus_kstat_inode_key(struct inode *inode, unsigned long *target_ino,
+		dev_t *target_dev, bool *is_fuse) {
 	struct fuse_inode *fi = NULL;
-	unsigned long target_ino = 0;
-	dev_t target_dev = 0;
-	bool is_fuse = false;
+
+	if (!inode)
+		return false;
 
 	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
 		fi = get_fuse_inode(inode);
 		if (!fi || !fi->inode.i_mapping) {
 			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
-			return;
+			return false;
 		}
-		target_ino = fi->inode.i_ino;
-		target_dev = fi->inode.i_sb->s_dev;
-		is_fuse = true;
-		goto out_spoof_kstat;
+		*target_ino = fi->inode.i_ino;
+		*target_dev = fi->inode.i_sb->s_dev;
+		*is_fuse = true;
+		return true;
 	}
-	
+
 	if (!inode->i_mapping) {
 		SUSFS_LOGE("inode->i_mapping is NULL\n");
-		return;
+		return false;
 	}
 
-	target_ino = inode->i_ino;
-	target_dev = inode->i_sb->s_dev;
+	*target_ino = inode->i_ino;
+	*target_dev = inode->i_sb->s_dev;
+	*is_fuse = false;
+	return true;
+}
 
-out_spoof_kstat:
+void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, unsigned long *out_ino) {
+	struct st_susfs_sus_kstat_hlist *entry = NULL;
+	unsigned long target_ino = 0;
+	dev_t target_dev = 0;
+	bool is_fuse = false;
+
+	if (!susfs_get_sus_kstat_inode_key(inode, &target_ino, &target_dev, &is_fuse))
+		return;
+
 	rcu_read_lock();
 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
 		if (entry->target_ino == target_ino &&
@@ -1380,8 +1391,10 @@ out_spoof_kstat:
 			entry->is_fuse == is_fuse)
 		{
 			SUSFS_LOGI("spoofing kstat for show_map_vma, target_ino: %lu, target_dev: %u\n", target_ino, target_dev);
-			*out_dev = entry->info.spoofed_dev;
-			*out_ino = entry->info.spoofed_ino;
+			if (entry->info.flags & KSTAT_SPOOF_DEV)
+				*out_dev = entry->info.spoofed_dev;
+			if (entry->info.flags & KSTAT_SPOOF_INO)
+				*out_ino = entry->info.spoofed_ino;
 			rcu_read_unlock();
 			return;
 		}
@@ -1412,17 +1425,26 @@ int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, b
 	return -EINVAL;
 }
 
-void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino, dev_t *out_target_dev) {
+void susfs_sus_kstat_spoof_inotify_fdinfo(struct inode *inode, unsigned long *out_target_ino, dev_t *out_target_dev) {
 	struct st_susfs_sus_kstat_hlist *entry = NULL;
+	unsigned long target_ino = 0;
+	dev_t target_dev = 0;
+	bool is_fuse = false;
+
+	if (!susfs_get_sus_kstat_inode_key(inode, &target_ino, &target_dev, &is_fuse))
+		return;
 
 	rcu_read_lock();
-	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
-		if (entry->target_ino == *out_target_ino &&
-			entry->target_dev == *out_target_dev)
+	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
+		if (entry->target_ino == target_ino &&
+			entry->target_dev == target_dev &&
+			entry->is_fuse == is_fuse)
 		{
-			SUSFS_LOGI("spoofing kstat for inotify_fdinfo, target_ino: %lu, target_dev: %u\n", *out_target_ino, *out_target_dev);
-			*out_target_ino = entry->info.spoofed_ino;
-			*out_target_dev = entry->info.spoofed_dev;
+			SUSFS_LOGI("spoofing kstat for inotify_fdinfo, target_ino: %lu, target_dev: %u\n", target_ino, target_dev);
+			if (entry->info.flags & KSTAT_SPOOF_INO)
+				*out_target_ino = entry->info.spoofed_ino;
+			if (entry->info.flags & KSTAT_SPOOF_DEV)
+				*out_target_dev = entry->info.spoofed_dev;
 			rcu_read_unlock();
 			return;
 		}
@@ -1430,17 +1452,25 @@ void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino, dev_t *
 	rcu_read_unlock();
 }
 
-void susfs_sus_kstat_spoof_proc_fd_seq_show(int *out_target_mnt_id, unsigned long *out_target_ino, dev_t target_dev) {
+void susfs_sus_kstat_spoof_proc_fd_seq_show(struct inode *inode, int *out_target_mnt_id, unsigned long *out_target_ino) {
 	struct st_susfs_sus_kstat_hlist *entry = NULL;
+	unsigned long target_ino = 0;
+	dev_t target_dev = 0;
+	bool is_fuse = false;
+
+	if (!susfs_get_sus_kstat_inode_key(inode, &target_ino, &target_dev, &is_fuse))
+		return;
 
 	rcu_read_lock();
-	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
-		if (entry->target_ino == *out_target_ino &&
-			entry->target_dev == target_dev)
+	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
+		if (entry->target_ino == target_ino &&
+			entry->target_dev == target_dev &&
+			entry->is_fuse == is_fuse)
 		{
-			SUSFS_LOGI("spoofing kstat for proc_fd_seq_show, target_ino: %lu, target_dev: %u\n", *out_target_ino, target_dev);
+			SUSFS_LOGI("spoofing kstat for proc_fd_seq_show, target_ino: %lu, target_dev: %u\n", target_ino, target_dev);
 			*out_target_mnt_id = entry->spoofed_mnt_id;
-			*out_target_ino = entry->info.spoofed_ino;
+			if (entry->info.flags & KSTAT_SPOOF_INO)
+				*out_target_ino = entry->info.spoofed_ino;
 			rcu_read_unlock();
 			return;
 		}

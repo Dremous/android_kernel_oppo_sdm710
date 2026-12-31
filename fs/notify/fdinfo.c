@@ -25,8 +25,8 @@
 
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);
-extern void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino,
-			dev_t *out_target_dev);
+extern void susfs_sus_kstat_spoof_inotify_fdinfo(struct inode *inode,
+			unsigned long *out_target_ino, dev_t *out_target_dev);
 #endif
 
 #if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_SUS_KSTAT)
@@ -115,7 +115,7 @@ static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
 				unsigned long ino = inode->i_ino;
 				dev_t dev = inode->i_sb->s_dev;
 
-				susfs_sus_kstat_spoof_inotify_fdinfo(&ino, &dev);
+				susfs_sus_kstat_spoof_inotify_fdinfo(inode, &ino, &dev);
 				seq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",
 						inode_mark->wd, ino, dev,
 						inotify_mark_user_mask(mark));
