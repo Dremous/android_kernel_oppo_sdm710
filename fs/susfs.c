@@ -40,12 +40,22 @@ DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
 #define SUSFS_LOGE(fmt, ...) 
 #endif
 
+static inline bool susfs_path_is_terminated(const char *path, size_t size)
+{
+	size_t i;
+
+	for (i = 0; i < size; i++) {
+		if (!path[i])
+			return true;
+	}
+	return false;
+}
+
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
 static DEFINE_MUTEX(susfs_mutex_lock_sus_path);
 static LIST_HEAD(LH_SUS_PATH_LOOP);
-const struct qstr susfs_fake_qstr_name = QSTR_INIT("..5.u.S", 7); // used to re-test the dcache lookup, make sure you don't have file named like this!!
 
 void susfs_add_sus_path(void __user **user_info) {
 	struct st_susfs_sus_path info = {0};
@@ -55,6 +65,11 @@ void susfs_add_sus_path(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!susfs_path_is_terminated(info.target_pathname, sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -108,6 +123,11 @@ void susfs_add_sus_path_loop(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!susfs_path_is_terminated(info.target_pathname, sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	if (*info.target_pathname == '\0') {
 		SUSFS_LOGE("target_pathname cannot be empty\n");
 		info.err = -EINVAL;
@@ -134,10 +154,17 @@ out_copy_to_user:
 	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_PATH_LOOP -> ret: %d\n", info.err);
 }
 
+/*
+ * Compatibility no-op for SUSFS v2.3.0 API on this 4.9 port. The supercall
+ * dispatcher still reports success for CMD_SUSFS_SET_SUS_PATH_UID_FILTER so
+ * existing managers can initialize; UID-filtered sus_path hiding is not
+ * implemented here.
+ */
 void susfs_set_sus_path_uid_filter(void __user **user_info) {
 	SUSFS_LOGI("susfs_set_sus_path_uid_filter is not implemented in 4.9 v2.3.0 port\n");
 }
 
+/* No app-string parser exists in this 4.9 port; kept as a link-compatible stub. */
 void susfs_parse_sus_path_app_strings(void) {
 }
 
@@ -332,6 +359,10 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
 			new_entry->target_dev = fi->inode.i_sb->s_dev;
 			new_entry->spoofed_mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount(path.mnt));
 			no_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);
+			if (!no_sus_vfsmnt) {
+				err = -EIO;
+				goto out_path_put_path;
+			}
 			err = statfs_by_dentry(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);
 			dput(no_sus_vfsmnt->mnt_root);
 			mntput(no_sus_vfsmnt);
@@ -351,6 +382,10 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
 		new_entry->target_dev = inode->i_sb->s_dev;
 		new_entry->spoofed_mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount(path.mnt));
 		no_sus_vfsmnt = susfs_get_non_sus_vfsmnt_from_vfsmnt(path.mnt);
+		if (!no_sus_vfsmnt) {
+			err = -EIO;
+			goto out_path_put_path;
+		}
 		err = statfs_by_dentry(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);
 		dput(no_sus_vfsmnt->mnt_root);
 		mntput(no_sus_vfsmnt);
@@ -373,6 +408,11 @@ void susfs_add_sus_kstat(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_sus_kstat __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!susfs_path_is_terminated(info.target_pathname, sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -491,6 +531,11 @@ void susfs_update_sus_kstat(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
+	if (!susfs_path_is_terminated(info.target_pathname, sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
+		goto out_copy_to_user;
+	}
+
 	new_entry = kzalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
 	if (!new_entry) {
 		info.err = -ENOMEM;
@@ -525,6 +570,7 @@ void susfs_update_sus_kstat(void __user **user_info) {
 		}
 	}
 	mutex_unlock(&susfs_mutex_lock_sus_kstat);
+	kfree(new_entry);
 	info.err = -ENOENT;
 
 out_copy_to_user:
@@ -891,9 +937,18 @@ void susfs_add_open_redirect(void __user **user_info) {
 	struct inode *target_inode, *redirected_inode;
 	bool is_first_dup_found = false;
 	bool is_second_dup_found = false;
+	unsigned long old_redirected_ino = 0;
+	dev_t old_redirected_dev = 0;
+	char old_target_pathname[SUSFS_MAX_LEN_PATHNAME];
 
 	if (copy_from_user(&info, (struct st_susfs_open_redirect __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!susfs_path_is_terminated(info.target_pathname, sizeof(info.target_pathname)) ||
+	    !susfs_path_is_terminated(info.redirected_pathname, sizeof(info.redirected_pathname))) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -961,7 +1016,7 @@ void susfs_add_open_redirect(void __user **user_info) {
 	new_entry_target->redirected_dev = redirected_inode->i_sb->s_dev;
 	new_entry_target->info.uid_scheme = info.uid_scheme;
 	new_entry_target->reversed_lookup_only = false;
-	new_entry_target->spoofed_mnt_id = real_mount(target_path.mnt)->mnt_id;
+	new_entry_target->spoofed_mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount(target_path.mnt));
 	(void)vfs_statfs(&target_path, &new_entry_target->spoofed_kstatfs);
 	memcpy(&new_entry_target->info, &info, sizeof(info));
 
@@ -989,14 +1044,20 @@ void susfs_add_open_redirect(void __user **user_info) {
 				goto out_path_put_target_path;
 			}
 			is_first_dup_found = true;
+			old_redirected_ino = tmp_entry_target->redirected_ino;
+			old_redirected_dev = tmp_entry_target->redirected_dev;
+			strscpy(old_target_pathname, tmp_entry_target->info.target_pathname,
+				sizeof(old_target_pathname));
 			hash_del_rcu(&tmp_entry_target->node);
 			break;
 		}
 	}
 
 	if (is_first_dup_found) {
-		hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, redirected_inode->i_ino) {
-			if (!strcmp(tmp_entry_redirected->info.target_pathname, info.redirected_pathname)) {
+		hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, old_redirected_ino) {
+			if (tmp_entry_redirected->reversed_lookup_only &&
+			    tmp_entry_redirected->target_dev == old_redirected_dev &&
+			    !strcmp(tmp_entry_redirected->info.redirected_pathname, old_target_pathname)) {
 				is_second_dup_found = true;
 				hash_del_rcu(&tmp_entry_redirected->node);
 				break;
@@ -1091,6 +1152,7 @@ out_srcu_read_unlock:
 int susfs_open_redirect_spoof_vfs_readlink(struct inode *inode, char __user *buffer, int buflen) {
 	struct st_susfs_open_redirect_hlist *entry = NULL;
 	int srcu_idx = srcu_read_lock(&susfs_srcu_open_redirect);
+	int len;
 
 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
 		if (entry->reversed_lookup_only &&
@@ -1098,18 +1160,19 @@ int susfs_open_redirect_spoof_vfs_readlink(struct inode *inode, char __user *buf
 		{
 			SUSFS_LOGI("spoof path '%s' to '%s'\n",
 					entry->info.target_pathname, entry->info.redirected_pathname);
-			if (strlen(entry->info.redirected_pathname) >= buflen) {
+			len = strlen(entry->info.redirected_pathname);
+			if (len >= buflen) {
 				SUSFS_LOGE("buflen not big enough\n");
 				srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
 				return -ENAMETOOLONG;
 			}
-			if (copy_to_user(buffer, entry->info.redirected_pathname, strlen(entry->info.redirected_pathname))) {
+			if (copy_to_user(buffer, entry->info.redirected_pathname, len)) {
 				SUSFS_LOGE("copy_to_user() failed\n");
 				srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
 				return -EFAULT;
 			}
 			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
-			return 0;
+			return len;
 		}
 	}
 	srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
@@ -1174,6 +1237,11 @@ void susfs_add_sus_map(void __user **user_info) {
 
 	if (copy_from_user(&info, (struct st_susfs_sus_map __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
+		goto out_copy_to_user;
+	}
+
+	if (!susfs_path_is_terminated(info.target_pathname, sizeof(info.target_pathname))) {
+		info.err = -EINVAL;
 		goto out_copy_to_user;
 	}
 
@@ -1248,8 +1316,12 @@ void susfs_get_enabled_features(void __user **user_info) {
 	size_t copied_size = 0;
 
 	if (!info) {
-		info->err = -ENOMEM;
-		goto out_copy_to_user;
+		int err = -ENOMEM;
+
+		if (*user_info)
+			copy_to_user(&((struct st_susfs_enabled_features __user *)*user_info)->err,
+				     &err, sizeof(err));
+		return;
 	}
 
 	if (copy_from_user(info, (struct st_susfs_enabled_features __user*)*user_info, sizeof(struct st_susfs_enabled_features))) {
@@ -1566,12 +1638,16 @@ void susfs_init(void) {\
 	SUSFS_LOGI("susfs is initialized! version: " SUSFS_VERSION " \n");
 }
 
+/*
+ * The sepolicy hook callers ignore these return values; report that the
+ * v2.4.0 sus_avd/sus_type tracking is unavailable in this 4.9 v2.3.0 port.
+ */
 int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed) {
-	return 0;
+	return -EOPNOTSUPP;
 }
 int susfs_add_sus_type(const char *secctx, u32 type_value) {
 	/* SUSFS v2.4.0 sepolicy hook; no sus_type consumer exists in the 4.9 v2.3.0 port. */
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 

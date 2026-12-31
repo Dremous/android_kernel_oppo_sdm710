@@ -143,6 +143,12 @@ DEFINE_MEMBER(netlink_kernel_cfg, compare)
 #endif
 DYNAMIC_STRUCT_END(netlink_kernel_cfg)
 
+/*
+ * Linux 4.9 note: task_struct has no thread_pid (added in 4.19) and lacks the
+ * security blob member guarded below, so these fields are intentionally not
+ * exposed to KPM modules on this kernel. KPM modules that depend on them are
+ * not compatible with this 4.9 build.
+ */
 DYNAMIC_STRUCT_BEGIN(task_struct)
 DEFINE_MEMBER(task_struct, pid)
 DEFINE_MEMBER(task_struct, tgid)

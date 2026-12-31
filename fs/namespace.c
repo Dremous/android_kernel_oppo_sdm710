@@ -169,16 +169,13 @@ static int mnt_alloc_group_id(struct mount *mnt)
 		res = ida_get_new_above(&mnt_group_ida,
 					DEFAULT_KSU_MNT_GROUP_ID,
 					&mnt->mnt_group_id);
-		goto bypass_orig_flow;
+		return res;
 	}
 #endif
 
 	res = ida_get_new_above(&mnt_group_ida,
 				mnt_group_start,
 				&mnt->mnt_group_id);
-#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-bypass_orig_flow:
-#endif
 	if (!res)
 		mnt_group_start = mnt->mnt_group_id + 1;
 
@@ -250,6 +247,9 @@ static struct mount *susfs_alloc_unshare_ksu_vfsmnt(const char *name, int old_mn
 	struct mount *mnt = kmem_cache_zalloc(mnt_cache, GFP_KERNEL);
 	if (mnt) {
 		mnt->mnt_id = old_mnt_id;
+		/* Mark immediately so an early error path in clone_mnt() does not
+		 * hand the still-used old mnt_id back to the ida. */
+		mnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;
 
 		if (name) {
 			mnt->mnt_devname = kstrdup_const(name, GFP_KERNEL);
@@ -1231,6 +1231,9 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 	struct super_block *sb = old->mnt.mnt_sb;
 	struct mount *mnt;
 	int err;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	bool susfs_reused_old_mnt_id = false;
+#endif
 
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	/*
@@ -1241,14 +1244,16 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 		if (susfs_is_current_ksu_domain()) {
 			/*
 			 * - If it is unsharing, we re-use old->mnt_id and assign it to
-			 *   mnt->mnt_id directly without going through the ida; the
-			 *   VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT bit set on
-			 *   mnt->mnt.mnt_flags below is the only way mnt_free_id() can
-			 *   tell that this mnt_id was not allocated by the ida.
+			 *   mnt->mnt_id directly without going through the ida. The
+			 *   VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT bit is the only way
+			 *   mnt_free_id() can tell that this mnt_id was not allocated
+			 *   by the ida, so it must be preserved on early failure and
+			 *   on the final mount.
 			 */
 			if (flag & CL_COPY_MNT_NS) {
 				mnt = susfs_alloc_unshare_ksu_vfsmnt(old->mnt_devname,
 						old->mnt_id);
+				susfs_reused_old_mnt_id = true;
 				goto bypass_orig_alloc;
 			}
 			/* else we just assign a fake mnt_id starting at DEFAULT_KSU_MNT_ID */
@@ -1297,10 +1302,9 @@ bypass_orig_alloc:
 	mnt->mnt.mnt_flags &= ~(MNT_WRITE_HOLD|MNT_MARKED|MNT_INTERNAL);
 
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-	if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {
-		if (susfs_is_current_ksu_domain() && (flag & CL_COPY_MNT_NS))
-			mnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;
-	}
+	mnt->mnt.mnt_flags &= ~VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;
+	if (susfs_reused_old_mnt_id)
+		mnt->mnt.mnt_flags |= VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT;
 #endif
 
 	/* Don't allow unprivileged users to change mount flags */
@@ -3857,7 +3861,8 @@ int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt)
 
 /*
  * Retrieve the non sus vfsmount from a vfsmount; takes a reference on both
- * &mnt->mnt and mnt->mnt.mnt_root.
+ * &mnt->mnt and mnt->mnt.mnt_root. Returns NULL without taking any reference
+ * if the resolved mount has no usable root dentry.
  */
 struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt)
 {
@@ -3866,12 +3871,11 @@ struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt)
 	lock_mount_hash();
 	for (; mnt && mnt->mnt_parent && mnt != mnt->mnt_parent &&
 			mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent) { }
-	mntget(&mnt->mnt);
-	if (!mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {
-		mntput(&mnt->mnt);
+	if (!mnt || !mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {
 		unlock_mount_hash();
-		return vfsmnt;
+		return NULL;
 	}
+	mntget(&mnt->mnt);
 	dget(mnt->mnt.mnt_root);
 	unlock_mount_hash();
 	return &mnt->mnt;
