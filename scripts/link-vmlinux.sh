@@ -188,6 +188,8 @@ kallsyms()
 	fi
 
 	if [ -n "${CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS}" ]; then
+		local ksu_all="${objtree}/.tmp_ksu_susfs_all_symbols"
+		local ksu_counts="${objtree}/.tmp_ksu_susfs_symbol_counts"
 		local ksu_symlist="${objtree}/.tmp_ksu_susfs_symbols"
 		local ksu_obj="${objtree}/drivers/kernelsu/built-in.o"
 
@@ -198,9 +200,19 @@ kallsyms()
 			echo >&2 "ERROR: missing KSU object for symbol hiding"
 			exit 1
 		fi
-		${NM} -n "${ksu_obj}" | awk 'NF >= 3 { print $3 }' | sort -u > "${ksu_symlist}"
-		if [ ! -s "${ksu_symlist}" ]; then
+		${NM} -n "${ksu_obj}" | awk 'NF >= 3 { print $3 }' | sort -u > "${ksu_all}"
+		if [ ! -s "${ksu_all}" ]; then
 			echo >&2 "ERROR: empty KSU symbol list generated from ${ksu_obj}"
+			exit 1
+		fi
+		# Only hide symbols that appear exactly once in the final link, so a
+		# generic KSU name cannot hide an unrelated same-named kernel symbol.
+		${NM} -n "${1}" | awk 'NF >= 3 { print $3 }' | sort | uniq -c | \
+			awk '{ print $2, $1 }' > "${ksu_counts}"
+		awk 'NR == FNR { count[$1] = $2; next } count[$0] == 1 { print $0 }' \
+			"${ksu_counts}" "${ksu_all}" > "${ksu_symlist}"
+		if [ ! -s "${ksu_symlist}" ]; then
+			echo >&2 "ERROR: no unique KSU symbols to hide (generated from ${ksu_obj})"
 			exit 1
 		fi
 		kallsymopt="${kallsymopt} --ksu-susfs-symbol-hide --ksu-susfs-symbol-list=${ksu_symlist}"
