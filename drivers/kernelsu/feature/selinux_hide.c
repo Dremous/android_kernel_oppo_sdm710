@@ -210,7 +210,9 @@ extern struct selinux_state selinux_state;
 #endif
 
 static struct page *ksu_fake_status_page __read_mostly = nullptr;
-static int ksu_prepare_fake_status_page()
+static DEFINE_MUTEX(ksu_fake_status_lock);
+
+static int __ksu_prepare_fake_status_page(void)
 {
 	struct page *real_page;
 
@@ -249,6 +251,16 @@ static int ksu_prepare_fake_status_page()
 	return 0;
 }
 
+static int ksu_prepare_fake_status_page(void)
+{
+	int err;
+
+	mutex_lock(&ksu_fake_status_lock);
+	err = __ksu_prepare_fake_status_page();
+	mutex_unlock(&ksu_fake_status_lock);
+	return err;
+}
+
 #ifdef CONFIG_KSU_SUSFS
 /*
  * The SUSFS kernel patch handles /sys/fs/selinux/{status,context,access}
@@ -278,13 +290,14 @@ bool fake_status_initialize_key __read_mostly = false;
 
 void initialize_fake_status(void)
 {
+	mutex_lock(&ksu_fake_status_lock);
 	if (fake_status)
-		return;
-
-	if (!ksu_fake_status_page && ksu_prepare_fake_status_page())
-		return;
-
+		goto out;
+	if (!ksu_fake_status_page && __ksu_prepare_fake_status_page())
+		goto out;
 	fake_status = ksu_fake_status_page;
+out:
+	mutex_unlock(&ksu_fake_status_lock);
 }
 #endif // CONFIG_KSU_SUSFS
 
