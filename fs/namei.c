@@ -18,6 +18,7 @@
 #include <linux/export.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/fs.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
@@ -51,6 +52,12 @@
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);
 extern const struct qstr susfs_fake_qstr_name;
+
+static inline bool susfs_is_fake_qstr_name(const struct qstr *name)
+{
+	return name->len == susfs_fake_qstr_name.len &&
+	       !memcmp(name->name, susfs_fake_qstr_name.name, name->len);
+}
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 extern struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode);
@@ -1715,8 +1722,8 @@ retry:
 			if (d_in_lookup(dentry))
 				d_lookup_done(dentry);
 			dput(dentry);
-			/* Never let a hidden path enter the create path with the fake qstr. */
-			if (flags & (LOOKUP_CREATE | LOOKUP_EXCL))
+			/* Never let a hidden path enter a create/rename-target path with the fake qstr. */
+			if (flags & (LOOKUP_CREATE | LOOKUP_EXCL | LOOKUP_RENAME_TARGET))
 				return ERR_PTR(-EACCES);
 			dentry = d_alloc(base, &susfs_fake_qstr_name);
 			found_sus_path = true;
@@ -5076,6 +5083,12 @@ retry_deleg:
 	error = PTR_ERR(new_dentry);
 	if (IS_ERR(new_dentry))
 		goto exit4;
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	if (susfs_is_fake_qstr_name(&new_dentry->d_name)) {
+		error = -EACCES;
+		goto exit5;
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	error = -EEXIST;
 	if ((flags & RENAME_NOREPLACE) && d_is_positive(new_dentry))
 		goto exit5;
