@@ -299,6 +299,17 @@ void initialize_fake_status(void)
 out:
 	mutex_unlock(&ksu_fake_status_lock);
 }
+
+struct page *ksu_selinux_hide_status_page(void)
+{
+	if (!fake_status && ksu_fake_status_init_pending())
+		initialize_fake_status();
+
+	if (current_uid().val < 10000 || !ksu_selinux_hide_enabled)
+		return NULL;
+
+	return fake_status;
+}
 #endif // CONFIG_KSU_SUSFS
 
 static int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp) __read_mostly = nullptr;

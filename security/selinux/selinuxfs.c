@@ -44,10 +44,8 @@
 #include "conditional.h"
 
 #ifdef CONFIG_KSU_SUSFS
-extern struct page *fake_status;
-extern struct static_key_false fake_status_initialize_key;
 extern bool ksu_selinux_hide_running __read_mostly;
-extern void initialize_fake_status(void);
+extern struct page *ksu_selinux_hide_status_page(void);
 extern int susfs_security_context_to_sid(const char *scontext, u32 scontext_len,
 					 u32 *sid, gfp_t gfp);
 extern int susfs_security_context_str_to_sid(const char *scontext, u32 *sid,
@@ -228,31 +226,21 @@ static const struct file_operations sel_handle_unknown_ops = {
 
 static int sel_open_handle_status(struct inode *inode, struct file *filp)
 {
-	struct page    *status = selinux_kernel_status_page();
+	struct page *status;
 
 #ifdef CONFIG_KSU_SUSFS
-	if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {
-		void *data = fake_status;
-
-		if (data) {
-			filp->private_data = data;
-			return 0;
-		}
+	status = ksu_selinux_hide_status_page();
+	if (status) {
+		filp->private_data = status;
+		return 0;
 	}
 #endif
 
+	status = selinux_kernel_status_page();
 	if (!status)
 		return -ENOMEM;
 
 	filp->private_data = status;
-
-#ifdef CONFIG_KSU_SUSFS
-	if (static_branch_unlikely(&fake_status_initialize_key)) {
-		if (!fake_status)
-			initialize_fake_status();
-	}
-#endif
-
 	return 0;
 }
 
