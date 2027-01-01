@@ -497,64 +497,22 @@ check_ptr:
 
 static __always_inline bool is_user_filename_su(const char __user **filename_user)
 {
-	uintptr_t buf;
-	constexpr char su[16] = SU_PATH;
+	const char __user *fn;
+	char buf[sizeof(SU_PATH) + 1] = { 0 };
+	long len;
 
-	// sugar prep
-	uintptr_t *su_p = (uintptr_t *)su;
-	uintptr_t __user *fn_p = (uintptr_t __user *)untagged_addr(*(char **)filename_user);
-
-	static_assert(sizeof(SU_PATH) + 1 == 16);
-
-	// cheaper than prefaulting (fault_in_readable, fault_in_pages_readable)
-	__builtin_prefetch(fn_p);
-
-	/*
-	 * it seems this is actually the slowest part, so we peek last word first to speed it up
-	 * NOTE: get_user rets EFAULT on err, so if we are copying a pointer that points to nothing, 
-	 * we also detect that and ret fast
-	 *
-	 * first read overreads, reading 8 bytes, "bin/su\0?" /  4 bytes, "su\0?" when we only need 7/3
-	 * but this is fine as we are guaranteed alignment, hardware provides trailing garbeg
-	 * if it is specially crafted and hits a page guard, we just get EFAULT anyway
-	 *
-	 * on 64-bit we do this in 2 word compare, 4 on 32-bit, little endian only!
-	 *
-	 */
-
-#ifdef CONFIG_64BIT
-	if (get_user(buf, &fn_p[1]))
+	if (!filename_user || !*filename_user)
 		return false;
 
-	if (likely((buf & 0x00FFFFFFFFFFFFFFUL) != (su_p[1] & 0x00FFFFFFFFFFFFFFUL)))
-		return false;
-#else
-	if (get_user(buf, &fn_p[3]))
+	fn = (const char __user *)untagged_addr(*(char **)filename_user);
+	if (!fn)
 		return false;
 
-	if (likely((buf & 0x00FFFFFFUL) != (su_p[3] & 0x00FFFFFFUL)))
+	len = strncpy_from_user(buf, fn, sizeof(buf) - 1);
+	if (len < 0)
 		return false;
 
-	if (unlikely(get_user(buf, &fn_p[2])))
-		return false;
-
-	if (buf != su_p[2])
-		return false;
-
-	if (unlikely(get_user(buf, &fn_p[1])))
-		return false;
-
-	if (unlikely(buf != su_p[1]))
-		return false;
-#endif
-	// last word
-	if (unlikely(get_user(buf, &fn_p[0])))
-		return false;
-
-	if (unlikely(buf != su_p[0]))
-		return false;
-
-	return true;
+	return !strcmp(buf, SU_PATH);
 }
 
 // note: u_argv, u_envp are pointers to argv/envp array, void * char __user * char __user *
@@ -579,6 +537,10 @@ static noinline int ksyscall_execve_ksud(const char *fn_name, void ***u_argv, vo
 
 	char fd_path[32];
 	int len = snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+	if (len < 0 || len >= (int)sizeof(fd_path)) {
+		ksu_close_fd(fd);
+		return -ENAMETOOLONG;
+	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 0)
 	uintptr_t mmap_page = vm_mmap(NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
@@ -591,7 +553,7 @@ static noinline int ksyscall_execve_ksud(const char *fn_name, void ***u_argv, vo
 	if (IS_ENABLED(CONFIG_KSU_DEBUG))
 		pr_info("mmap page: 0x%lx \n", mmap_page);
 
-	if (!!copy_to_user((void *)mmap_page, fd_path, sizeof(fd_path))) {
+	if (!!copy_to_user((void *)mmap_page, fd_path, len + 1)) {
 		ksyscall(munmap, mmap_page, PAGE_SIZE);
 		ksu_close_fd(fd);
 		return -EFAULT;

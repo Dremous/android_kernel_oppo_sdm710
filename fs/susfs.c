@@ -1102,6 +1102,63 @@ out_path_put_path:
 	return err;
 }
 
+static bool susfs_sus_kstat_key_has_other_entry(
+	const struct st_susfs_sus_kstat_hlist *skip,
+	unsigned long target_ino, unsigned long target_dev, bool is_fuse)
+{
+	struct st_susfs_sus_kstat_hlist *entry;
+
+	hash_for_each_possible(SUS_KSTAT_HLIST, entry, node, target_ino) {
+		if (entry != skip &&
+		    entry->target_ino == target_ino &&
+		    entry->target_dev == target_dev &&
+		    entry->is_fuse == is_fuse)
+			return true;
+	}
+	return false;
+}
+
+static void susfs_clear_old_sus_kstat_flag(const char *target_pathname,
+					   bool old_is_fuse, unsigned long old_ino,
+					   unsigned long old_dev)
+{
+	struct path path;
+	struct inode *new_inode;
+	struct inode *old_inode;
+	struct super_block *sb = NULL;
+
+	if (kern_path(target_pathname, 0, &path))
+		return;
+
+	new_inode = d_backing_inode(path.dentry);
+	if (!new_inode)
+		goto out_path_put;
+
+	if (old_is_fuse) {
+		struct fuse_inode *fi = NULL;
+
+		if (new_inode->i_sb->s_magic == FUSE_SUPER_MAGIC)
+			fi = get_fuse_inode(new_inode);
+		if (fi && fi->inode.i_sb && fi->inode.i_sb->s_dev == old_dev)
+			sb = fi->inode.i_sb;
+	} else if (new_inode->i_sb && new_inode->i_sb->s_dev == old_dev) {
+		sb = new_inode->i_sb;
+	}
+
+	if (sb) {
+		old_inode = ilookup(sb, old_ino);
+		if (old_inode) {
+			if (old_inode->i_mapping)
+				clear_bit(AS_FLAGS_SUS_KSTAT,
+					  &old_inode->i_mapping->flags);
+			iput(old_inode);
+		}
+	}
+
+out_path_put:
+	path_put(&path);
+}
+
 void susfs_add_sus_kstat(void __user **user_info) {
 	struct st_susfs_sus_kstat info = {0};
 	struct st_susfs_sus_kstat_hlist *new_entry, *tmp_entry;
@@ -1169,6 +1226,18 @@ void susfs_add_sus_kstat(void __user **user_info) {
 					new_entry->info.spoofed_atime_tv_nsec, new_entry->info.spoofed_mtime_tv_nsec, new_entry->info.spoofed_ctime_tv_nsec,
 					new_entry->info.spoofed_blksize, new_entry->info.spoofed_blocks, new_entry->spoofed_mnt_id);
 #endif
+			if (tmp_entry->target_ino != new_entry->target_ino ||
+			    tmp_entry->target_dev != new_entry->target_dev ||
+			    tmp_entry->is_fuse != new_entry->is_fuse) {
+				if (!susfs_sus_kstat_key_has_other_entry(tmp_entry,
+									 tmp_entry->target_ino,
+									 tmp_entry->target_dev,
+									 tmp_entry->is_fuse))
+					susfs_clear_old_sus_kstat_flag(new_entry->info.target_pathname,
+								      tmp_entry->is_fuse,
+								      tmp_entry->target_ino,
+								      tmp_entry->target_dev);
+			}
 			hash_del_rcu(&tmp_entry->node);
 			hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, new_entry->target_ino);
 			mutex_unlock(&susfs_mutex_lock_sus_kstat);
@@ -1259,6 +1328,18 @@ void susfs_update_sus_kstat(void __user **user_info) {
 			}
 			SUSFS_LOGI("updating target_ino from '%lu' to '%lu' for pathname: '%s' in SUS_KSTAT_HLIST\n",
 					tmp_entry->target_ino, new_entry->target_ino, new_entry->info.target_pathname);
+			if (tmp_entry->target_ino != new_entry->target_ino ||
+			    tmp_entry->target_dev != new_entry->target_dev ||
+			    tmp_entry->is_fuse != new_entry->is_fuse) {
+				if (!susfs_sus_kstat_key_has_other_entry(tmp_entry,
+									 tmp_entry->target_ino,
+									 tmp_entry->target_dev,
+									 tmp_entry->is_fuse))
+					susfs_clear_old_sus_kstat_flag(new_entry->info.target_pathname,
+								      tmp_entry->is_fuse,
+								      tmp_entry->target_ino,
+								      tmp_entry->target_dev);
+			}
 			hash_del_rcu(&tmp_entry->node);
 			hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, new_entry->target_ino);
 			mutex_unlock(&susfs_mutex_lock_sus_kstat);
@@ -1526,14 +1607,14 @@ void susfs_set_uname(void __user **user_info) {
 
 	write_seqlock(&susfs_uname_seqlock);
 	if (!strcmp(info.release, "default")) {
-		strscpy(my_uname.release, utsname()->release, __NEW_UTS_LEN);
+		strscpy(my_uname.release, utsname()->release, sizeof(my_uname.release));
 	} else {
-		strscpy(my_uname.release, info.release, __NEW_UTS_LEN);
+		strscpy(my_uname.release, info.release, sizeof(my_uname.release));
 	}
 	if (!strcmp(info.version, "default")) {
-		strscpy(my_uname.version, utsname()->version, __NEW_UTS_LEN);
+		strscpy(my_uname.version, utsname()->version, sizeof(my_uname.version));
 	} else {
-		strscpy(my_uname.version, info.version, __NEW_UTS_LEN);
+		strscpy(my_uname.version, info.version, sizeof(my_uname.version));
 	}
 	write_sequnlock(&susfs_uname_seqlock);
 
@@ -1556,8 +1637,8 @@ void susfs_spoof_uname(struct new_utsname* tmp) {
 
 	do {
 		seq = read_seqbegin(&susfs_uname_seqlock);
-		strscpy(tmp->release, my_uname.release, __NEW_UTS_LEN);
-		strscpy(tmp->version, my_uname.version, __NEW_UTS_LEN);
+		strscpy(tmp->release, my_uname.release, sizeof(tmp->release));
+		strscpy(tmp->version, my_uname.version, sizeof(tmp->version));
 	} while (read_seqretry(&susfs_uname_seqlock, seq));
 }
 #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
@@ -2534,12 +2615,12 @@ out_copy_to_user:
 static int __maybe_unused copy_config_to_buf(const char *config_string, char *buf_ptr, size_t *copied_size, size_t bufsize) {
 	size_t tmp_size = strlen(config_string);
 
-	*copied_size += tmp_size;
-	if (*copied_size >= bufsize) {
+	if (*copied_size >= bufsize || tmp_size >= bufsize - *copied_size) {
 		SUSFS_LOGE("bufsize is not big enough to hold the string.\n");
 		return -EINVAL;
 	}
 	memcpy(buf_ptr, config_string, tmp_size);
+	*copied_size += tmp_size;
 	return 0;
 }
 
@@ -2556,11 +2637,6 @@ void susfs_get_enabled_features(void __user **user_info) {
 			err = -EFAULT;
 		SUSFS_LOGI("CMD_SUSFS_SHOW_ENABLED_FEATURES -> ret: %d\n", err);
 		return;
-	}
-
-	if (copy_from_user(info, (struct st_susfs_enabled_features __user*)*user_info, sizeof(struct st_susfs_enabled_features))) {
-		info->err = -EFAULT;
-		goto out_copy_to_user;
 	}
 
 	buf_ptr = info->enabled_features;
@@ -2616,6 +2692,7 @@ void susfs_get_enabled_features(void __user **user_info) {
 	buf_ptr = info->enabled_features + copied_size;
 #endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 
+	info->enabled_features[copied_size] = '\0';
 	info->err = 0;
 out_copy_to_user:
 	if (copy_to_user((struct st_susfs_enabled_features __user*)*user_info, info, sizeof(struct st_susfs_enabled_features))) {
@@ -2636,7 +2713,7 @@ void susfs_show_variant(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
-	strscpy(info.susfs_variant, SUSFS_VARIANT, SUSFS_MAX_VARIANT_BUFSIZE-1);
+	strscpy(info.susfs_variant, SUSFS_VARIANT, sizeof(info.susfs_variant));
 	info.err = 0;
 out_copy_to_user:
 	if (copy_to_user((struct st_susfs_variant __user*)*user_info, &info, sizeof(info))) {
@@ -2654,7 +2731,7 @@ void susfs_show_version(void __user **user_info) {
 		goto out_copy_to_user;
 	}
 
-	strscpy(info.susfs_version, SUSFS_VERSION, SUSFS_MAX_VERSION_BUFSIZE-1);
+	strscpy(info.susfs_version, SUSFS_VERSION, sizeof(info.susfs_version));
 	info.err = 0;
 out_copy_to_user:
 	if (copy_to_user((struct st_susfs_version __user*)*user_info, &info, sizeof(info))) {

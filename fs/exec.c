@@ -1684,6 +1684,13 @@ extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *ar
 			void *envp, int *flags);
 extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
 				void *envp, int *flags);
+extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
+				void *envp, int *flags, int *retval);
+extern int ksu_setup_preinit_file(struct filename **filename_ptr,
+				struct user_arg_ptr *argv_user);
+extern int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr,
+				void *argv_user, void *envp_user, int *flags,
+				int *retval, int *preinit_fd);
 #endif
 
 /*
@@ -1699,24 +1706,27 @@ static int do_execveat_common(int fd, struct filename *filename,
 	struct file *file;
 	struct files_struct *displaced;
 	int retval;
+#ifdef CONFIG_KSU_SUSFS
+	bool ksu_sucompat_handled = false;
+	bool ksu_preinit_retry = false;
+	int ksu_preinit_fd = -1;
+#endif
 
 	if (IS_ERR(filename))
 		return PTR_ERR(filename);
 
 #ifdef CONFIG_KSU_SUSFS
-	if (likely(susfs_is_current_proc_no_su())) {
-		goto orig_flow;
-	}
+	if (!susfs_is_current_proc_no_su() &&
+	    static_branch_likely(&ksu_su_compat_enabled)) {
+		int ksu_ret;
 
-	if (static_branch_likely(&ksu_su_compat_enabled)) {
-		if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {
-			ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
-		} else {
-			ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
-		}
+		if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted))
+			ksu_ret = ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+		else
+			ksu_ret = ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+		if (ksu_ret == 0)
+			ksu_sucompat_handled = true;
 	}
-
-orig_flow:
 #endif
 
 	/*
@@ -1750,6 +1760,11 @@ orig_flow:
 
 	check_unsafe_exec(bprm);
 	current->in_execve = 1;
+
+#ifdef CONFIG_KSU_SUSFS
+	if (current->pid == 1)
+		ksu_preinit_fd = ksu_setup_preinit_file(&filename, &argv);
+#endif
 
 	file = do_open_execat(fd, filename, flags);
 	retval = PTR_ERR(file);
@@ -1829,6 +1844,11 @@ orig_flow:
 	}
 
 	retval = exec_binprm(bprm);
+#ifdef CONFIG_KSU_SUSFS
+	if (ksu_sucompat_handled)
+		ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp,
+						  &flags, &retval);
+#endif
 	if (retval < 0)
 		goto out;
 
@@ -1859,9 +1879,22 @@ out_free:
 	kfree(pathbuf);
 
 out_files:
+#ifdef CONFIG_KSU_SUSFS
+	if (ksu_preinit_fd >= 0) {
+		if (ksu_preinit_handle_post_execveat(&fd, &filename, &argv, &envp,
+						     &flags, &retval,
+						     &ksu_preinit_fd) == -EINVAL)
+			ksu_preinit_retry = true;
+		ksu_preinit_fd = -1;
+	}
+#endif
 	if (displaced)
 		reset_files_struct(displaced);
 out_ret:
+#ifdef CONFIG_KSU_SUSFS
+	if (ksu_preinit_retry)
+		return do_execveat_common(fd, filename, argv, envp, flags);
+#endif
 	putname(filename);
 	return retval;
 }

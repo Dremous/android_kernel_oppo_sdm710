@@ -70,9 +70,15 @@ static int do_add_try_umount_local(const struct ksu_add_try_umount_cmd *cmd)
 		return 0;
 
 	case KSU_UMOUNT_ADD: {
-		long len = strncpy_from_user(buf, (const char __user *)cmd->arg, sizeof(buf) - 1);
+		long len;
+
+		if (!cmd->arg)
+			return -EINVAL;
+		len = strncpy_from_user(buf, (const char __user *)cmd->arg, sizeof(buf) - 1);
 		if (len <= 0)
 			return -EFAULT;
+		if (len >= sizeof(buf) - 1)
+			return -ENAMETOOLONG;
 		buf[sizeof(buf) - 1] = '\0';
 
 		new_entry = kzalloc(sizeof(*new_entry), GFP_KERNEL);
@@ -100,9 +106,15 @@ static int do_add_try_umount_local(const struct ksu_add_try_umount_cmd *cmd)
 	}
 
 	case KSU_UMOUNT_DEL: {
-		long len = strncpy_from_user(buf, (const char __user *)cmd->arg, sizeof(buf) - 1);
+		long len;
+
+		if (!cmd->arg)
+			return -EINVAL;
+		len = strncpy_from_user(buf, (const char __user *)cmd->arg, sizeof(buf) - 1);
 		if (len <= 0)
 			return -EFAULT;
+		if (len >= sizeof(buf) - 1)
+			return -ENAMETOOLONG;
 		buf[sizeof(buf) - 1] = '\0';
 
 		down_write(&mount_list_lock);
@@ -147,31 +159,18 @@ static int do_list_try_umount_local(const struct ksu_list_try_umount_cmd *cmd)
 	char *output_buf;
 	size_t output_size, offset = 0;
 	bool using_vmalloc = false;
-	int mount_count = 0;
 	int ret = 0;
+	int written;
 
-#define EXT_UMOUNT_MAX_SIZE (2 * 1024 * 1024)
-#define EXT_UMOUNT_DEFAULT_SIZE (64 * 1024)
+#define EXT_UMOUNT_MAX_SIZE (1024 * 1024)
+#define EXT_UMOUNT_DEFAULT_SIZE 4096
 
-	if (!cmd)
+	if (!cmd || !cmd->arg)
 		return -EINVAL;
-	if (cmd->buf_size > 1024 * 1024)
-		return -EINVAL;
-
-	output_size = cmd->buf_size ? cmd->buf_size : 4096;
-	if (!cmd->arg || output_size == 0)
+	if (cmd->buf_size > EXT_UMOUNT_MAX_SIZE)
 		return -EINVAL;
 
-	down_read(&mount_list_lock);
-	list_for_each_entry (entry, &mount_list, list)
-		mount_count++;
-	up_read(&mount_list_lock);
-
-	output_size = 1024 + mount_count * 200;
-	if (output_size < EXT_UMOUNT_DEFAULT_SIZE)
-		output_size = EXT_UMOUNT_DEFAULT_SIZE;
-	if (output_size > EXT_UMOUNT_MAX_SIZE)
-		output_size = EXT_UMOUNT_MAX_SIZE;
+	output_size = cmd->buf_size ? cmd->buf_size : EXT_UMOUNT_DEFAULT_SIZE;
 
 	output_buf = kzalloc(output_size, GFP_KERNEL | __GFP_NOWARN);
 	if (!output_buf) {
@@ -181,20 +180,33 @@ static int do_list_try_umount_local(const struct ksu_list_try_umount_cmd *cmd)
 	if (!output_buf)
 		return -ENOMEM;
 
-	offset += snprintf(output_buf + offset, output_size - offset,
-					   "Mount Point\tFlags\n");
-	offset += snprintf(output_buf + offset, output_size - offset,
-					   "----------\t-----\n");
+	written = snprintf(output_buf, output_size,
+			   "Mount Point\tFlags\n----------\t-----\n");
+	if (written < 0) {
+		ret = -EFAULT;
+		goto out_free;
+	}
+	if ((size_t)written >= output_size) {
+		ret = -ENOSPC;
+		goto out_free;
+	}
+	offset = written;
 
 	down_read(&mount_list_lock);
 	list_for_each_entry (entry, &mount_list, list) {
-		int written = snprintf(output_buf + offset, output_size - offset,
-							   "%s\t%u\n", entry->umountable, entry->flags);
+		size_t remaining = output_size - offset;
+
+		if (!remaining) {
+			ret = -ENOSPC;
+			break;
+		}
+		written = snprintf(output_buf + offset, remaining,
+				   "%s\t%u\n", entry->umountable, entry->flags);
 		if (written < 0) {
 			ret = -EFAULT;
 			break;
 		}
-		if (written >= (int)(output_size - offset)) {
+		if ((size_t)written >= remaining) {
 			ret = -ENOSPC;
 			break;
 		}
@@ -207,6 +219,7 @@ static int do_list_try_umount_local(const struct ksu_list_try_umount_cmd *cmd)
 			ret = -EFAULT;
 	}
 
+out_free:
 	if (using_vmalloc)
 		vfree(output_buf);
 	else

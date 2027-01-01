@@ -17,6 +17,9 @@
 
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 #include <linux/susfs_def.h>
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);
+#endif
 #endif
 
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
@@ -296,7 +299,8 @@ static int susfs_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
 	if (r->mnt_id >= DEFAULT_KSU_MNT_ID)
 		return 0;
 
-	seq_printf(m, "%i %i %u:%u ", r->mnt_id, r->mnt_parent->mnt_id,
+	seq_printf(m, "%i %i %u:%u ", r->mnt_id,
+		   susfs_get_non_sus_mnt_id_from_mnt(r->mnt_parent),
 		   MAJOR(sb->s_dev), MINOR(sb->s_dev));
 	if (sb->s_op->show_path) {
 		err = sb->s_op->show_path(m, mnt->mnt_root);

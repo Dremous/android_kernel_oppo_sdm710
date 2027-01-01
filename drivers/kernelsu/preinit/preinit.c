@@ -100,6 +100,11 @@ int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *
 	struct path path;
 	int fd, len;
 
+	if (!filename_ptr || IS_ERR_OR_NULL(*filename_ptr) || !argv_user)
+		return -EINVAL;
+	if (current->pid != 1 || !current->mm)
+		return -EINVAL;
+
 	if (likely(!READ_ONCE(ksu_preinit_file)))
 		return -EINVAL;
 
@@ -121,6 +126,11 @@ int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *
 	fd_install(fd, file);
 
 	len = snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+	if (len < 0 || len >= (int)sizeof(fd_path)) {
+		pr_err("preinit: invalid fd path length: %d\n", len);
+		ksu_close_fd(fd);
+		return -EINVAL;
+	}
 	if (kern_path(fd_path, LOOKUP_FOLLOW, &path)) {
 		pr_err("preinit: %s not reachable, booting without preinit\n", fd_path);
 		ksu_close_fd(fd);
@@ -128,8 +138,7 @@ int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *
 	}
 	path_put(&path);
 
-	memset((void *)(*filename_ptr)->name, 0, strlen((*filename_ptr)->name));
-	memcpy((void *)(*filename_ptr)->name, (void *)fd_path, strlen(fd_path));
+	memcpy((void *)(*filename_ptr)->name, (void *)fd_path, len + 1);
 
 	pr_info("preinit: exec runner via %s\n", fd_path);
 	return fd;
@@ -138,13 +147,20 @@ int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *
 int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv_user,
 				     void *envp_user, int *flags, int *retval, int *preinit_fd)
 {
-	if (*retval && *preinit_fd > 0) {
-		ksu_close_fd(*preinit_fd);
-		memset((void *)(*filename_ptr)->name, 0, strlen((*filename_ptr)->name));
-		memcpy((void *)(*filename_ptr)->name, INIT_PATH, strlen(INIT_PATH));
-		return -EINVAL;
+	if (!preinit_fd || *preinit_fd < 0)
+		return 0;
+
+	if (*retval >= 0) {
+		/* O_CLOEXEC already closed the runner fd on successful exec. */
+		*preinit_fd = -1;
+		return 0;
 	}
-	return 0;
+
+	ksu_close_fd(*preinit_fd);
+	*preinit_fd = -1;
+	if (filename_ptr && !IS_ERR_OR_NULL(*filename_ptr) && (*filename_ptr)->name)
+		memcpy((void *)(*filename_ptr)->name, INIT_PATH, sizeof(INIT_PATH));
+	return -EINVAL;
 }
 
 bool ksu_preinit_handle_execve(const char __user **filename_user, const char __user *const __user *argv_user,

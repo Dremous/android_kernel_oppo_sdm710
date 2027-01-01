@@ -4,6 +4,18 @@ struct ksu_file_wrapper {
 };
 
 static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp);
+static int ksu_wrapper_release(struct inode *inode, struct file *filp);
+
+static struct file *ksu_wrapper_unwrap_file(struct file *file)
+{
+	if (file && file->f_op && file->f_op->release == ksu_wrapper_release) {
+		struct ksu_file_wrapper *data = file->private_data;
+
+		if (data && data->orig)
+			return data->orig;
+	}
+	return file;
+}
 
 static int ksu_wrapper_open(struct inode *ino, struct file *fp)
 {
@@ -33,7 +45,13 @@ static const struct file_operations ksu_file_wrapper_inode_fops = {
 static loff_t ksu_wrapper_llseek(struct file *fp, loff_t off, int flags) {
 	struct ksu_file_wrapper* data = fp->private_data;
 	struct file* orig = data->orig;
-	return orig->f_op->llseek(data->orig, off, flags);
+	loff_t ret;
+
+	orig->f_pos = fp->f_pos;
+	ret = orig->f_op->llseek(orig, off, flags);
+	if (ret >= 0)
+		fp->f_pos = ret;
+	return ret;
 }
 
 static ssize_t ksu_wrapper_read(struct file *fp, char __user *ptr, size_t sz, loff_t *off) {
@@ -49,18 +67,85 @@ static ssize_t ksu_wrapper_write(struct file *fp, const char __user *ptr, size_t
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0)
-static ssize_t ksu_wrapper_read_iter(struct kiocb *iocb, struct iov_iter *iovi) {
+struct ksu_wrapper_kiocb {
+	struct kiocb iocb;
+	struct kiocb *orig_iocb;
+};
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
+static void ksu_wrapper_ki_complete(struct kiocb *iocb, long ret, long ret2)
+{
+	struct ksu_wrapper_kiocb *wrapper = container_of(iocb, struct ksu_wrapper_kiocb, iocb);
+	struct kiocb *orig = wrapper->orig_iocb;
+
+	orig->ki_pos = iocb->ki_pos;
+	kfree(wrapper);
+	if (orig->ki_complete)
+		orig->ki_complete(orig, ret, ret2);
+}
+#else
+static void ksu_wrapper_ki_complete(struct kiocb *iocb, long ret)
+{
+	struct ksu_wrapper_kiocb *wrapper = container_of(iocb, struct ksu_wrapper_kiocb, iocb);
+	struct kiocb *orig = wrapper->orig_iocb;
+
+	orig->ki_pos = iocb->ki_pos;
+	kfree(wrapper);
+	if (orig->ki_complete)
+		orig->ki_complete(orig, ret);
+}
+#endif
+
+static ssize_t ksu_wrapper_do_iter(struct kiocb *iocb, struct iov_iter *iovi, bool is_write)
+{
 	struct ksu_file_wrapper* data = iocb->ki_filp->private_data;
 	struct file* orig = data->orig;
-	iocb->ki_filp = orig;
-	return orig->f_op->read_iter(iocb, iovi);
+	struct kiocb tmp;
+	ssize_t ret;
+
+	if (!iocb->ki_complete) {
+		struct file *wrapper_file = iocb->ki_filp;
+
+		tmp = *iocb;
+		tmp.ki_filp = orig;
+		if (is_write)
+			ret = orig->f_op->write_iter(&tmp, iovi);
+		else
+			ret = orig->f_op->read_iter(&tmp, iovi);
+		*iocb = tmp;
+		iocb->ki_filp = wrapper_file;
+		return ret;
+	}
+
+	{
+		struct ksu_wrapper_kiocb *wrapper = kmalloc(sizeof(*wrapper), GFP_KERNEL);
+
+		if (!wrapper)
+			return -ENOMEM;
+		wrapper->iocb = *iocb;
+		wrapper->iocb.ki_filp = orig;
+		wrapper->iocb.ki_complete = ksu_wrapper_ki_complete;
+		wrapper->orig_iocb = iocb;
+
+		if (is_write)
+			ret = orig->f_op->write_iter(&wrapper->iocb, iovi);
+		else
+			ret = orig->f_op->read_iter(&wrapper->iocb, iovi);
+
+		if (ret == -EIOCBQUEUED)
+			return ret;
+		iocb->ki_pos = wrapper->iocb.ki_pos;
+		kfree(wrapper);
+		return ret;
+	}
+}
+
+static ssize_t ksu_wrapper_read_iter(struct kiocb *iocb, struct iov_iter *iovi) {
+	return ksu_wrapper_do_iter(iocb, iovi, false);
 }
 
 static ssize_t ksu_wrapper_write_iter(struct kiocb *iocb, struct iov_iter *iovi) {
-	struct ksu_file_wrapper* data = iocb->ki_filp->private_data;
-	struct file* orig = data->orig;
-	iocb->ki_filp = orig;
-	return orig->f_op->write_iter(iocb, iovi);
+	return ksu_wrapper_do_iter(iocb, iovi, true);
 }
 #endif
 
@@ -68,15 +153,25 @@ static ssize_t ksu_wrapper_write_iter(struct kiocb *iocb, struct iov_iter *iovi)
 static int ksu_wrapper_iopoll(struct kiocb *kiocb, struct io_comp_batch* icb, unsigned int v) {
 	struct ksu_file_wrapper* data = kiocb->ki_filp->private_data;
 	struct file* orig = data->orig;
+	struct file* wrapper_file = kiocb->ki_filp;
+	int ret;
+
 	kiocb->ki_filp = orig;
-	return orig->f_op->iopoll(kiocb, icb, v);
+	ret = orig->f_op->iopoll(kiocb, icb, v);
+	kiocb->ki_filp = wrapper_file;
+	return ret;
 }
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
 static int ksu_wrapper_iopoll(struct kiocb *kiocb, bool spin) {
 	struct ksu_file_wrapper* data = kiocb->ki_filp->private_data;
 	struct file* orig = data->orig;
+	struct file* wrapper_file = kiocb->ki_filp;
+	int ret;
+
 	kiocb->ki_filp = orig;
-	return orig->f_op->iopoll(kiocb, spin);
+	ret = orig->f_op->iopoll(kiocb, spin);
+	kiocb->ki_filp = wrapper_file;
+	return ret;
 }
 #endif
 
@@ -127,7 +222,22 @@ static long ksu_wrapper_compat_ioctl(struct file *fp, unsigned int cmd, unsigned
 static int ksu_wrapper_mmap(struct file *fp, struct vm_area_struct * vma) {
 	struct ksu_file_wrapper* data = fp->private_data;
 	struct file* orig = data->orig;
-	return orig->f_op->mmap(orig, vma);
+	struct file* wrapper_file = vma->vm_file;
+	int ret;
+
+	if (!orig->f_op->mmap)
+		return -ENODEV;
+
+	get_file(orig);
+	vma->vm_file = orig;
+	ret = orig->f_op->mmap(orig, vma);
+	if (ret) {
+		fput(orig);
+		vma->vm_file = wrapper_file;
+		return ret;
+	}
+	fput(wrapper_file);
+	return 0;
 }
 
 static int ksu_wrapper_flush(struct file *fp, fl_owner_t id) {
@@ -137,13 +247,13 @@ static int ksu_wrapper_flush(struct file *fp, fl_owner_t id) {
 }
 
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 1, 0)
 static int ksu_wrapper_fsync(struct file *fp, loff_t off1, loff_t off2, int datasync) {
 	struct ksu_file_wrapper* data = fp->private_data;
 	struct file* orig = data->orig;
-	return orig->f_op->fsync(orig, off1, off2, datasync);
+	if (orig->f_op->fsync)
+		return orig->f_op->fsync(orig, off1, off2, datasync);
+	return -EINVAL;
 }
-#endif
 
 static int ksu_wrapper_fasync(int arg, struct file *fp, int arg2) {
 	struct ksu_file_wrapper* data = fp->private_data;
@@ -268,6 +378,7 @@ static long ksu_wrapper_fallocate(struct file *fp, int mode, loff_t offset, loff
 static void ksu_wrapper_show_fdinfo(struct seq_file *m, struct file *f) {
 	struct ksu_file_wrapper* data = f->private_data;
 	struct file* orig = data->orig;
+	orig->f_pos = f->f_pos;
 	if (orig->f_op->show_fdinfo) {
 		orig->f_op->show_fdinfo(m, orig);
 	}
@@ -276,6 +387,7 @@ static void ksu_wrapper_show_fdinfo(struct seq_file *m, struct file *f) {
 static int ksu_wrapper_show_fdinfo(struct seq_file *m, struct file *f) {
 	struct ksu_file_wrapper* data = f->private_data;
 	struct file* orig = data->orig;
+	orig->f_pos = f->f_pos;
 	if (orig->f_op->show_fdinfo) {
 		orig->f_op->show_fdinfo(m, orig);
 	}
@@ -287,9 +399,12 @@ static int ksu_wrapper_show_fdinfo(struct seq_file *m, struct file *f) {
 // https://cs.android.com/android/kernel/superproject/+/common-android-mainline:common/fs/read_write.c;l=1593-1606;drc=398da7defe218d3e51b0f3bdff75147e28125b60
 static ssize_t ksu_wrapper_copy_file_range(struct file *file_in, loff_t pos_in, struct file *file_out,
 		loff_t pos_out, size_t len, unsigned int flags) {
-	struct ksu_file_wrapper* data = file_out->private_data;
-	struct file* orig = data->orig;
-	return orig->f_op->copy_file_range(file_in, pos_in, orig, pos_out, len, flags);
+	struct file *in = ksu_wrapper_unwrap_file(file_in);
+	struct file *out = ksu_wrapper_unwrap_file(file_out);
+
+	if (!out->f_op->copy_file_range)
+		return -EOPNOTSUPP;
+	return out->f_op->copy_file_range(in, pos_in, out, pos_out, len, flags);
 }
 #endif
 
@@ -302,14 +417,17 @@ static ssize_t ksu_wrapper_copy_file_range(struct file *file_in, loff_t pos_in, 
 static loff_t ksu_wrapper_remap_file_range(struct file *file_in, loff_t pos_in,
 				struct file *file_out, loff_t pos_out,
 				loff_t len, unsigned int remap_flags) {
+	struct file *in = ksu_wrapper_unwrap_file(file_in);
+	struct file *out = ksu_wrapper_unwrap_file(file_out);
+
 	if (remap_flags & REMAP_FILE_DEDUP) {
-		struct ksu_file_wrapper* data = file_out->private_data;
-		struct file* orig = data->orig;
-		return orig->f_op->remap_file_range(file_in, pos_in, orig, pos_out, len, remap_flags);
+		if (!out->f_op->remap_file_range)
+			return -EOPNOTSUPP;
+		return out->f_op->remap_file_range(in, pos_in, out, pos_out, len, remap_flags);
 	} else {
-		struct ksu_file_wrapper* data = file_in->private_data;
-		struct file* orig = data->orig;
-		return orig->f_op->remap_file_range(orig, pos_in, file_out, pos_out, len, remap_flags);
+		if (!in->f_op->remap_file_range)
+			return -EOPNOTSUPP;
+		return in->f_op->remap_file_range(in, pos_in, out, pos_out, len, remap_flags);
 	}
 }
 #endif
@@ -377,9 +495,7 @@ static struct ksu_file_wrapper* ksu_create_file_wrapper(struct file* fp) {
 #endif
 	p->ops.flush = fp->f_op->flush ? ksu_wrapper_flush : NULL;
 	p->ops.release = ksu_wrapper_release;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(3, 1, 0)
 	p->ops.fsync = fp->f_op->fsync ? ksu_wrapper_fsync : NULL;
-#endif
 	p->ops.fasync = fp->f_op->fasync ? ksu_wrapper_fasync : NULL;
 	p->ops.lock = fp->f_op->lock ? ksu_wrapper_lock : NULL;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)

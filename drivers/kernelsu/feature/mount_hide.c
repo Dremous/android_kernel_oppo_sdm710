@@ -1,4 +1,5 @@
 #include <linux/version.h>
+#include <asm/barrier.h>
 #include <linux/cache.h>
 #include <linux/compiler.h>
 #include <linux/cred.h>
@@ -144,9 +145,11 @@ static bool ksu_mount_hide_enabled __read_mostly = false;
  * or a SUSFS replacement. Under CFI this is a jump-table entry, which is
  * exactly what must be called back.
  */
-static ksu_show_fn ksu_orig_show_vfsmnt;
-static ksu_show_fn ksu_orig_show_mountinfo;
-static ksu_show_fn ksu_orig_show_vfsstat;
+#define KSU_MOUNT_SHOW_SLOTS 2
+
+static ksu_show_fn ksu_orig_show_vfsmnt[KSU_MOUNT_SHOW_SLOTS];
+static ksu_show_fn ksu_orig_show_mountinfo[KSU_MOUNT_SHOW_SLOTS];
+static ksu_show_fn ksu_orig_show_vfsstat[KSU_MOUNT_SHOW_SLOTS];
 
 static const char *const ksu_mount_markers[] = {
 	"/adb/", "/data/adb", "kernelsu", "magisk", "zygisk", "/debug_ramdisk",
@@ -276,7 +279,7 @@ static bool ksu_should_hide_mount_for_current(void)
 	uid_t uid;
 	bool isolated;
 
-	if (!ksu_mount_hide_enabled)
+	if (!READ_ONCE(ksu_mount_hide_enabled))
 		return false;
 
 	uid = current_uid().val;
@@ -322,20 +325,47 @@ static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu
 	return 0;
 }
 
-static int __nocfi ksu_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
+static int __nocfi ksu_show_vfsmnt_0(struct seq_file *m, struct vfsmount *mnt)
 {
-	return ksu_filter_show(m, mnt, ksu_orig_show_vfsmnt);
+	return ksu_filter_show(m, mnt, READ_ONCE(ksu_orig_show_vfsmnt[0]));
 }
 
-static int __nocfi ksu_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
+static int __nocfi ksu_show_vfsmnt_1(struct seq_file *m, struct vfsmount *mnt)
 {
-	return ksu_filter_show(m, mnt, ksu_orig_show_mountinfo);
+	return ksu_filter_show(m, mnt, READ_ONCE(ksu_orig_show_vfsmnt[1]));
 }
 
-static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+static int __nocfi ksu_show_mountinfo_0(struct seq_file *m, struct vfsmount *mnt)
 {
-	return ksu_filter_show(m, mnt, ksu_orig_show_vfsstat);
+	return ksu_filter_show(m, mnt, READ_ONCE(ksu_orig_show_mountinfo[0]));
 }
+
+static int __nocfi ksu_show_mountinfo_1(struct seq_file *m, struct vfsmount *mnt)
+{
+	return ksu_filter_show(m, mnt, READ_ONCE(ksu_orig_show_mountinfo[1]));
+}
+
+static int __nocfi ksu_show_vfsstat_0(struct seq_file *m, struct vfsmount *mnt)
+{
+	return ksu_filter_show(m, mnt, READ_ONCE(ksu_orig_show_vfsstat[0]));
+}
+
+static int __nocfi ksu_show_vfsstat_1(struct seq_file *m, struct vfsmount *mnt)
+{
+	return ksu_filter_show(m, mnt, READ_ONCE(ksu_orig_show_vfsstat[1]));
+}
+
+static ksu_show_fn ksu_show_vfsmnt_filters[KSU_MOUNT_SHOW_SLOTS] = {
+	ksu_show_vfsmnt_0, ksu_show_vfsmnt_1,
+};
+
+static ksu_show_fn ksu_show_mountinfo_filters[KSU_MOUNT_SHOW_SLOTS] = {
+	ksu_show_mountinfo_0, ksu_show_mountinfo_1,
+};
+
+static ksu_show_fn ksu_show_vfsstat_filters[KSU_MOUNT_SHOW_SLOTS] = {
+	ksu_show_vfsstat_0, ksu_show_vfsstat_1,
+};
 
 enum ksu_mount_file {
 	KSU_MOUNT_FILE_NONE = 0,
@@ -368,25 +398,27 @@ static enum ksu_mount_file ksu_mount_file_type(struct file *file)
 int ksu_mount_hide_file_permission(struct file *file, int mask)
 {
 	struct seq_file *m;
-	ksu_show_fn *orig, *slot, filter;
+	ksu_show_fn *orig_slots, *filter_slots;
+	ksu_show_fn current;
+	int i;
 
 	if (!(mask & MAY_READ))
 		return 0;
-	if (unlikely(!ksu_mount_hide_enabled))
+	if (unlikely(!READ_ONCE(ksu_mount_hide_enabled)))
 		return 0;
 
 	switch (ksu_mount_file_type(file)) {
 	case KSU_MOUNT_FILE_MOUNTS:
-		orig = &ksu_orig_show_vfsmnt;
-		filter = ksu_show_vfsmnt;
+		orig_slots = ksu_orig_show_vfsmnt;
+		filter_slots = ksu_show_vfsmnt_filters;
 		break;
 	case KSU_MOUNT_FILE_MOUNTINFO:
-		orig = &ksu_orig_show_mountinfo;
-		filter = ksu_show_mountinfo;
+		orig_slots = ksu_orig_show_mountinfo;
+		filter_slots = ksu_show_mountinfo_filters;
 		break;
 	case KSU_MOUNT_FILE_MOUNTSTATS:
-		orig = &ksu_orig_show_vfsstat;
-		filter = ksu_show_vfsstat;
+		orig_slots = ksu_orig_show_vfsstat;
+		filter_slots = ksu_show_vfsstat_filters;
 		break;
 	default:
 		return 0;
@@ -403,34 +435,68 @@ int ksu_mount_hide_file_permission(struct file *file, int mask)
 		/* 4.4+ ..: mounts_open_common() uses seq_open_private(). */
 		struct ksu_proc_mounts *p = m->private;
 
-		slot = &p->show;
+		current = READ_ONCE(p->show);
+		if (unlikely(!current))
+			return 0;
+		mutex_lock(&ksu_mount_hide_mutex);
+		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
+			if (current == READ_ONCE(filter_slots[i]))
+				goto out_unlock;
+		}
+		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
+			if (current == READ_ONCE(orig_slots[i])) {
+				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
+				goto out_unlock;
+			}
+		}
+		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
+			if (!READ_ONCE(orig_slots[i])) {
+				WRITE_ONCE(orig_slots[i], current);
+				smp_wmb();
+				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
+				goto out_unlock;
+			}
+		}
+		pr_warn_ratelimited("mount_hide: no free show slot for proc mount file\n");
+out_unlock:
+		mutex_unlock(&ksu_mount_hide_mutex);
+		return 0;
 	} else {
 		/* 3.4 .. 4.3: seq_file is embedded in struct proc_mounts. */
 		struct ksu_proc_mounts_legacy *p = (void *)m;
 
-		slot = &p->show;
-	}
-
-	if (unlikely(!*slot))
+		current = READ_ONCE(p->show);
+		if (unlikely(!current))
+			return 0;
+		mutex_lock(&ksu_mount_hide_mutex);
+		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
+			if (current == READ_ONCE(filter_slots[i]))
+				goto out_unlock_legacy;
+		}
+		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
+			if (current == READ_ONCE(orig_slots[i])) {
+				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
+				goto out_unlock_legacy;
+			}
+		}
+		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
+			if (!READ_ONCE(orig_slots[i])) {
+				WRITE_ONCE(orig_slots[i], current);
+				smp_wmb();
+				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
+				goto out_unlock_legacy;
+			}
+		}
+		pr_warn_ratelimited("mount_hide: no free show slot for legacy proc mount file\n");
+out_unlock_legacy:
+		mutex_unlock(&ksu_mount_hide_mutex);
 		return 0;
-	if (*slot == filter)
-		return 0; /* already installed for this file */
-
-	/*
-	 * Chain to whatever mounts_open() installed. Do NOT compare it with the
-	 * kallsyms address: under CFI the slot holds the function's jump-table
-	 * entry (e.g. show_vfsmnt.<hash>.cfi_jt), and with SUSFS sus_mount on it
-	 * holds susfs_show_vfsmnt() instead. Calling the stored pointer keeps the
-	 * original filtering (and CFI) intact.
-	 */
-	WRITE_ONCE(*orig, *slot);
-	*slot = filter;
-	return 0;
+	}
 }
 
 static int mount_hide_feature_get(u64 *value)
 {
-	*value = ksu_mount_hide_enabled ? 1 : 0;
+	*value = READ_ONCE(ksu_mount_hide_enabled) ? 1 : 0;
 	return 0;
 }
 
@@ -440,7 +506,7 @@ static int mount_hide_feature_set(u64 value)
 
 	pr_info("mount_hide: set to %d\n", enable);
 	mutex_lock(&ksu_mount_hide_mutex);
-	ksu_mount_hide_enabled = enable;
+	WRITE_ONCE(ksu_mount_hide_enabled, enable);
 	mutex_unlock(&ksu_mount_hide_mutex);
 	return 0;
 }
@@ -461,7 +527,7 @@ void __init ksu_mount_hide_init(void)
 void __exit ksu_mount_hide_exit(void)
 {
 	mutex_lock(&ksu_mount_hide_mutex);
-	ksu_mount_hide_enabled = false;
+	WRITE_ONCE(ksu_mount_hide_enabled, false);
 	mutex_unlock(&ksu_mount_hide_mutex);
 	ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);
 }

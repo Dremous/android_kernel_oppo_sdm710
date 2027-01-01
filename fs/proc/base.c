@@ -2338,7 +2338,7 @@ proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 	struct vm_area_struct *vma;
 	struct task_struct *task;
 	struct mm_struct *mm;
-	unsigned long nr_files, pos, i;
+	unsigned long nr_files, pos, i, filled;
 	struct flex_array *fa = NULL;
 	struct map_files_info info;
 	struct map_files_info *p;
@@ -2363,6 +2363,7 @@ proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 	down_read(&mm->mmap_sem);
 
 	nr_files = 0;
+	filled = 0;
 
 	/*
 	 * We need two passes here:
@@ -2375,7 +2376,13 @@ proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 	 */
 
 	for (vma = mm->mmap, pos = 2; vma; vma = vma->vm_next) {
-		if (vma->vm_file && ++pos > ctx->pos)
+		if (!vma->vm_file)
+			continue;
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+		if (SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
+			continue;
+#endif
+		if (++pos > ctx->pos)
 			nr_files++;
 	}
 
@@ -2391,7 +2398,7 @@ proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 			mmput(mm);
 			goto out_put_task;
 		}
-		for (i = 0, vma = mm->mmap, pos = 2; vma;
+		for (i = 0, filled = 0, vma = mm->mmap, pos = 2; vma;
 				vma = vma->vm_next) {
 			if (!vma->vm_file)
 				continue;
@@ -2406,13 +2413,23 @@ proc_map_files_readdir(struct file *file, struct dir_context *ctx)
 			info.len = snprintf(info.name,
 					sizeof(info.name), "%lx-%lx",
 					vma->vm_start, vma->vm_end);
-			if (flex_array_put(fa, i++, &info, GFP_KERNEL))
-				BUG();
+			if (flex_array_put(fa, filled, &info, GFP_KERNEL)) {
+				ret = -ENOMEM;
+				break;
+			}
+			filled++;
 		}
 	}
 	up_read(&mm->mmap_sem);
 
-	for (i = 0; i < nr_files; i++) {
+	if (ret) {
+		if (fa)
+			flex_array_free(fa);
+		mmput(mm);
+		goto out_put_task;
+	}
+
+	for (i = 0; i < filled; i++) {
 		p = flex_array_get(fa, i);
 		if (!proc_fill_cache(file, ctx,
 				      p->name, p->len,
