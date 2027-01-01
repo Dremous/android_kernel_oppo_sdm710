@@ -14,9 +14,6 @@ $(info -- MDIR: $(MDIR))
 
 REPO_NAME   := SukiSU-Nova
 
-VERSION_BASE    := 30000
-VERSION_OFFSET  := 4001
-
 GIT_BIN  := /usr/bin/env PATH="$$PATH":/usr/bin:/usr/local/bin git
 
 KSU_SRC := $(if $(filter $(srctree),$(src)),$(src),$(srctree)/$(src))
@@ -24,16 +21,13 @@ KSU_SRC := $(if $(wildcard $(KSU_SRC)/../.git),$(KSU_SRC),$(MDIR))
 
 git_short_sha    = $(shell cd $(KSU_SRC) && $(GIT_BIN) rev-parse --short=8 HEAD 2>/dev/null)
 git_branch       = $(shell cd $(KSU_SRC) && $(GIT_BIN) rev-parse --abbrev-ref HEAD 2>/dev/null)
-git_commit_count = $(shell cd $(KSU_SRC) && $(GIT_BIN) rev-list --count HEAD 2>/dev/null)
-git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 
-# Keep builds reproducible and offline: use an explicit build override or the
-# local git history, never query GitHub from the kernel Makefile.
+# Keep builds reproducible and offline: fixed defaults independent of clone
+# depth; build scripts may override either value explicitly.
 KSU_VERSION_OVERRIDE ?=
 VERSION_TAG_OVERRIDE ?=
-LOCAL_COUNT := $(git_commit_count)
-KSU_VERSION := $(if $(KSU_VERSION_OVERRIDE),$(KSU_VERSION_OVERRIDE),$(if $(shell test "$(LOCAL_COUNT)" -gt $(VERSION_OFFSET) 2>/dev/null && echo yes),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) - $(VERSION_OFFSET)),41000))
-VERSION_TAG := $(or $(VERSION_TAG_OVERRIDE),$(git_latest_tag),3.0.0)
+KSU_VERSION := $(or $(KSU_VERSION_OVERRIDE),41000)
+VERSION_TAG := $(or $(VERSION_TAG_OVERRIDE),3.0.0)
 KSU_VERSION_FULL := $(if $(call git_short_sha),v$(VERSION_TAG)-$(call git_short_sha)@$(call git_branch),v$(VERSION_TAG)-$(REPO_NAME)-unknown@unknown)
 $(info -- $(REPO_NAME) version: $(KSU_VERSION) [$(KSU_VERSION_FULL)])
 
