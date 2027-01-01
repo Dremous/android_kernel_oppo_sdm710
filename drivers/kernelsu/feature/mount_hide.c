@@ -399,7 +399,7 @@ int ksu_mount_hide_file_permission(struct file *file, int mask)
 {
 	struct seq_file *m;
 	ksu_show_fn *orig_slots, *filter_slots;
-	ksu_show_fn current;
+	ksu_show_fn cur_show;
 	int i;
 
 	if (!(mask & MAY_READ))
@@ -435,23 +435,23 @@ int ksu_mount_hide_file_permission(struct file *file, int mask)
 		/* 4.4+ ..: mounts_open_common() uses seq_open_private(). */
 		struct ksu_proc_mounts *p = m->private;
 
-		current = READ_ONCE(p->show);
-		if (unlikely(!current))
+		cur_show = READ_ONCE(p->show);
+		if (unlikely(!cur_show))
 			return 0;
 		mutex_lock(&ksu_mount_hide_mutex);
 		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
-			if (current == READ_ONCE(filter_slots[i]))
+			if (cur_show == READ_ONCE(filter_slots[i]))
 				goto out_unlock;
 		}
 		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
-			if (current == READ_ONCE(orig_slots[i])) {
+			if (cur_show == READ_ONCE(orig_slots[i])) {
 				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
 				goto out_unlock;
 			}
 		}
 		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
 			if (!READ_ONCE(orig_slots[i])) {
-				WRITE_ONCE(orig_slots[i], current);
+				WRITE_ONCE(orig_slots[i], cur_show);
 				smp_wmb();
 				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
 				goto out_unlock;
@@ -465,23 +465,23 @@ out_unlock:
 		/* 3.4 .. 4.3: seq_file is embedded in struct proc_mounts. */
 		struct ksu_proc_mounts_legacy *p = (void *)m;
 
-		current = READ_ONCE(p->show);
-		if (unlikely(!current))
+		cur_show = READ_ONCE(p->show);
+		if (unlikely(!cur_show))
 			return 0;
 		mutex_lock(&ksu_mount_hide_mutex);
 		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
-			if (current == READ_ONCE(filter_slots[i]))
+			if (cur_show == READ_ONCE(filter_slots[i]))
 				goto out_unlock_legacy;
 		}
 		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
-			if (current == READ_ONCE(orig_slots[i])) {
+			if (cur_show == READ_ONCE(orig_slots[i])) {
 				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
 				goto out_unlock_legacy;
 			}
 		}
 		for (i = 0; i < KSU_MOUNT_SHOW_SLOTS; i++) {
 			if (!READ_ONCE(orig_slots[i])) {
-				WRITE_ONCE(orig_slots[i], current);
+				WRITE_ONCE(orig_slots[i], cur_show);
 				smp_wmb();
 				WRITE_ONCE(p->show, READ_ONCE(filter_slots[i]));
 				goto out_unlock_legacy;
