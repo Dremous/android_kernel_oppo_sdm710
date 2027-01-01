@@ -207,6 +207,8 @@ kallsyms()
 		fi
 		# Only hide symbols that appear exactly once in the final link, so a
 		# generic KSU name cannot hide an unrelated same-named kernel symbol.
+		# Colliding KSU names intentionally stay visible; a stricter policy
+		# would need to rename those KSU statics with ksu_/susfs_ prefixes.
 		${NM} -n "${1}" | awk 'NF >= 3 { print $3 }' | sort | uniq -c | \
 			awk '{ print $2, $1 }' > "${ksu_counts}"
 		awk 'NR == FNR { count[$1] = $2; next } count[$0] == 1 { print $0 }' \
