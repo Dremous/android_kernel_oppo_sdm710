@@ -163,7 +163,7 @@ static int do_list_try_umount_local(const struct ksu_list_try_umount_cmd *cmd)
 	int written;
 
 #define EXT_UMOUNT_MAX_SIZE (1024 * 1024)
-#define EXT_UMOUNT_DEFAULT_SIZE 4096
+#define EXT_UMOUNT_DEFAULT_SIZE (64 * 1024)
 
 	if (!cmd || !cmd->arg)
 		return -EINVAL;

@@ -1,20 +1,38 @@
 struct ksu_file_wrapper {
 	struct file *orig;
 	struct file_operations ops;
+	struct list_head list;
 };
+
+static LIST_HEAD(ksu_file_wrappers);
+static DEFINE_SPINLOCK(ksu_file_wrappers_lock);
 
 static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp);
 static int ksu_wrapper_release(struct inode *inode, struct file *filp);
 
+/*
+ * Identify wrappers by their per-instance f_ops pointer instead of comparing
+ * the release function pointer.  This keeps callers from treating an unrelated
+ * file's private_data as a ksu_file_wrapper when CFI transforms function
+ * pointers, while still keeping the lookup independent of private_data.
+ */
 static struct file *ksu_wrapper_unwrap_file(struct file *file)
 {
-	if (file && file->f_op && file->f_op->release == ksu_wrapper_release) {
-		struct ksu_file_wrapper *data = file->private_data;
+	struct ksu_file_wrapper *data;
+	struct file *orig = file;
 
-		if (data && data->orig)
-			return data->orig;
+	if (!file || !file->f_op)
+		return file;
+
+	spin_lock(&ksu_file_wrappers_lock);
+	list_for_each_entry(data, &ksu_file_wrappers, list) {
+		if (&data->ops == file->f_op) {
+			orig = data->orig;
+			break;
+		}
 	}
-	return file;
+	spin_unlock(&ksu_file_wrappers_lock);
+	return orig;
 }
 
 static int ksu_wrapper_open(struct inode *ino, struct file *fp)
@@ -156,9 +174,17 @@ static int ksu_wrapper_iopoll(struct kiocb *kiocb, struct io_comp_batch* icb, un
 	struct file* wrapper_file = kiocb->ki_filp;
 	int ret;
 
-	kiocb->ki_filp = orig;
+	if (!orig->f_op->iopoll)
+		return -EOPNOTSUPP;
+
+	/*
+	 * iopoll is a synchronous callback and the driver expects the caller's
+	 * original kiocb to stay intact.  Swap ki_filp only for the duration of
+	 * the call and always restore it before returning to the io_uring layer.
+	 */
+	WRITE_ONCE(kiocb->ki_filp, orig);
 	ret = orig->f_op->iopoll(kiocb, icb, v);
-	kiocb->ki_filp = wrapper_file;
+	WRITE_ONCE(kiocb->ki_filp, wrapper_file);
 	return ret;
 }
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
@@ -168,9 +194,13 @@ static int ksu_wrapper_iopoll(struct kiocb *kiocb, bool spin) {
 	struct file* wrapper_file = kiocb->ki_filp;
 	int ret;
 
-	kiocb->ki_filp = orig;
+	if (!orig->f_op->iopoll)
+		return -EOPNOTSUPP;
+
+	/* See the 6.1 variant: restore ki_filp on every return path. */
+	WRITE_ONCE(kiocb->ki_filp, orig);
 	ret = orig->f_op->iopoll(kiocb, spin);
-	kiocb->ki_filp = wrapper_file;
+	WRITE_ONCE(kiocb->ki_filp, wrapper_file);
 	return ret;
 }
 #endif
@@ -464,6 +494,7 @@ static struct ksu_file_wrapper* ksu_create_file_wrapper(struct file* fp) {
 	get_file(fp);
 
 	p->orig = fp;
+	INIT_LIST_HEAD(&p->list);
 	p->ops.owner = THIS_MODULE;
 	p->ops.llseek = fp->f_op->llseek ? ksu_wrapper_llseek : NULL;
 	p->ops.read = fp->f_op->read ? ksu_wrapper_read : NULL;
@@ -524,11 +555,18 @@ static struct ksu_file_wrapper* ksu_create_file_wrapper(struct file* fp) {
 	p->ops.splice_eof = fp->f_op->splice_eof ? ksu_wrapper_splice_eof : NULL;
 #endif
 
+	spin_lock(&ksu_file_wrappers_lock);
+	list_add_tail(&p->list, &ksu_file_wrappers);
+	spin_unlock(&ksu_file_wrappers_lock);
+
 	return p;
 }
 
 static void ksu_release_file_wrapper(struct ksu_file_wrapper *data)
 {
+	spin_lock(&ksu_file_wrappers_lock);
+	list_del_init(&data->list);
+	spin_unlock(&ksu_file_wrappers_lock);
 	fput((struct file*) data->orig);
 	kfree(data);
 }

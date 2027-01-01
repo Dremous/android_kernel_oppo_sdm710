@@ -110,7 +110,9 @@ jobs:
             vendor/oplus/OP46B1.config
 
           echo "===== Final kernel config checks ====="
-          grep -E 'CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KPM|CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_KALLSYMS' out/.config
+          grep -E 'CONFIG_JUMP_LABEL|CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_KPM|CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO|CONFIG_KALLSYMS' out/.config
+          grep -q '^CONFIG_JUMP_LABEL=y$' out/.config \
+            || { echo 'ERROR: CONFIG_JUMP_LABEL must be enabled for preinit'; exit 1; }
           grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
           grep -q '^CONFIG_KSU_SUSFS_INLINE_HOOK=y$' out/.config
           grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config
@@ -137,9 +139,13 @@ jobs:
             || { echo 'ERROR: SUSFS v2.4.0 symbols were not linked into vmlinux'; exit 1; }
           nm out/vmlinux | grep -q ' susfs_init$' \
             || { echo 'ERROR: SUSFS init hook was not linked into vmlinux'; exit 1; }
+          strings out/vmlinux | grep -Fq 'preinit: runner staged' \
+            || { echo 'ERROR: preinit setup was not compiled into vmlinux'; exit 1; }
+          strings out/vmlinux | grep -Fq 'preinit: exec runner via ' \
+            || { echo 'ERROR: preinit exec hook was not compiled into vmlinux'; exit 1; }
           {
             echo 'SUSFS_VERSION=v2.4.0'
-            grep -E '^CONFIG_KSU_SUSFS|^# CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' out/.config
+            grep -E '^CONFIG_JUMP_LABEL|^CONFIG_KSU_SUSFS|^# CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER' out/.config
             nm out/vmlinux | grep -E ' (susfs_init|susfs_show_version|susfs_handle_reboot|ksu_handle_sys_reboot)$' || true
           } | tee susfs-info.txt
 
