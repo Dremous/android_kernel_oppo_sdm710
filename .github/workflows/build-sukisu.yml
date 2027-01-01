@@ -38,15 +38,17 @@ jobs:
         run: |
           set -eux
           CLANG_COMMIT=70a12c4fe88940ab2b0e6d763492dffa2f07e15a
-          CLANG_SHA256=08b0fac0ff70bad004dbb0848e268924561f32d9a261091b754c20702a20b997
+          CLANG_WRAPPER_SHA256=2603435cc1f030ded14648f6ad19c70fa640c9f4b53aad73a83321753571a4b5
+          CLANG_REAL_SHA256=69e6d00e8596eba85cbcf2cd87639fe3f8dbed397cba6d98a8c2def68a7a4044
           GCC_COMMIT=5e030eafe024784a73cdf47e6936ac0dbfc763dc
           GCC_SHA256=ac0b90a52207fd3aa7a414be51c181fc0e4e6dd29c2cd05d9cca82cbcb4e7402
           mkdir -p "$RUNNER_TEMP/toolchains/clang" "$RUNNER_TEMP/toolchains/gcc64"
           curl -fsSL --retry 5 --retry-delay 3 \
             -o "$RUNNER_TEMP/clang.tar.gz" \
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${CLANG_COMMIT}/clang-r536225.tar.gz"
-          echo "${CLANG_SHA256}  $RUNNER_TEMP/clang.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/toolchains/clang"
+          echo "${CLANG_REAL_SHA256}  $RUNNER_TEMP/toolchains/clang/bin/clang-19" | sha256sum -c -
+          echo "${CLANG_WRAPPER_SHA256}  $RUNNER_TEMP/toolchains/clang/bin/clang" | sha256sum -c -
           curl -fsSL --retry 5 --retry-delay 3 \
             -o "$RUNNER_TEMP/gcc64.tar.gz" \
             "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/archive/${GCC_COMMIT}.tar.gz"
