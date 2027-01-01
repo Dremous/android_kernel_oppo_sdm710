@@ -1686,6 +1686,8 @@ extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
 				void *envp, int *flags);
 extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
 				void *envp, int *flags, int *retval);
+#endif
+#if defined(CONFIG_KSU_SUSFS) && defined(CONFIG_JUMP_LABEL)
 extern int ksu_setup_preinit_file(struct filename **filename_ptr,
 				struct user_arg_ptr *argv_user);
 extern int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr,
@@ -1708,6 +1710,8 @@ static int do_execveat_common(int fd, struct filename *filename,
 	int retval;
 #ifdef CONFIG_KSU_SUSFS
 	bool ksu_sucompat_handled = false;
+#endif
+#if defined(CONFIG_KSU_SUSFS) && defined(CONFIG_JUMP_LABEL)
 	bool ksu_preinit_retry = false;
 	int ksu_preinit_fd = -1;
 #endif
@@ -1761,7 +1765,7 @@ static int do_execveat_common(int fd, struct filename *filename,
 	check_unsafe_exec(bprm);
 	current->in_execve = 1;
 
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && defined(CONFIG_JUMP_LABEL)
 	if (current->pid == 1)
 		ksu_preinit_fd = ksu_setup_preinit_file(&filename, &argv);
 #endif
@@ -1879,7 +1883,7 @@ out_free:
 	kfree(pathbuf);
 
 out_files:
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && defined(CONFIG_JUMP_LABEL)
 	if (ksu_preinit_fd >= 0) {
 		if (ksu_preinit_handle_post_execveat(&fd, &filename, &argv, &envp,
 						     &flags, &retval,
@@ -1891,7 +1895,7 @@ out_files:
 	if (displaced)
 		reset_files_struct(displaced);
 out_ret:
-#ifdef CONFIG_KSU_SUSFS
+#if defined(CONFIG_KSU_SUSFS) && defined(CONFIG_JUMP_LABEL)
 	if (ksu_preinit_retry)
 		return do_execveat_common(fd, filename, argv, envp, flags);
 #endif
