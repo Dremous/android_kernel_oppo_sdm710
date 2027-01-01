@@ -3333,6 +3333,13 @@ static int atomic_open(struct nameidata *nd, struct dentry *dentry,
 				       open_to_namei_flags(open_flag),
 				       mode, opened);
 	d_lookup_done(dentry);
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	if (!error && file->f_path.dentry &&
+	    file->f_path.dentry != DENTRY_NOT_SET &&
+	    d_backing_inode(file->f_path.dentry) &&
+	    susfs_is_inode_sus_path(d_backing_inode(file->f_path.dentry)))
+		error = -ENOENT;
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	if (!error) {
 		/*
 		 * We didn't have the inode before the open, so check open
@@ -3359,6 +3366,10 @@ static int atomic_open(struct nameidata *nd, struct dentry *dentry,
 				fsnotify_create(dir, dentry);
 			if (unlikely(d_is_negative(dentry))) {
 				error = -ENOENT;
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+			} else if (susfs_is_inode_sus_path(d_backing_inode(dentry))) {
+				error = -ENOENT;
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 			} else {
 				path->dentry = dentry;
 				path->mnt = nd->path.mnt;
