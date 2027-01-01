@@ -305,7 +305,7 @@ struct page *ksu_selinux_hide_status_page(void)
 	if (!fake_status && ksu_fake_status_init_pending())
 		initialize_fake_status();
 
-	if (current_uid().val < 10000 || !ksu_selinux_hide_enabled)
+	if (current_uid().val < 10000 || !ksu_selinux_hide_running)
 		return NULL;
 
 	return fake_status;
