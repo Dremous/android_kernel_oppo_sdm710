@@ -359,7 +359,7 @@ SYSCALL_DEFINE4(fallocate, int, fd, int, mode, loff_t, offset, loff_t, len)
 }
 
 #ifdef CONFIG_KSU_SUSFS
-/* SukiSU-Ultra keeps ksu_su_compat_enabled as a plain bool, not a static key. */
+/* ksu_su_compat_enabled is a static key in this kernel tree. */
 extern struct static_key_true ksu_su_compat_enabled;
 extern bool __ksu_is_allow_uid_for_current(uid_t uid);
 extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode,

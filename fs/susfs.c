@@ -281,6 +281,7 @@ static void susfs_restore_creds(struct cred *orig_cred) {
 DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
 static DEFINE_MUTEX(susfs_mutex_lock_sus_path);
 static LIST_HEAD(LH_SUS_PATH_LOOP);
+#define SUSFS_SUS_PATH_LOOP_MAX 1024
 const struct qstr susfs_fake_qstr_name = QSTR_INIT("..5.u.S", 7); // used to re-test the dcache lookup, make sure you don't have file named like this!!
 
 bool susfs_is_uid_allowed_for_sus_path(uid_t uid);
@@ -391,7 +392,9 @@ out_copy_to_user:
 
 void susfs_add_sus_path_loop(void __user **user_info) {
 	struct st_susfs_sus_path_list *new_list = NULL;
+	struct st_susfs_sus_path_list *cursor = NULL;
 	struct st_susfs_sus_path info = {0};
+	int loop_count = 0;
 
 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
@@ -418,6 +421,24 @@ void susfs_add_sus_path_loop(void __user **user_info) {
 	strscpy(new_list->target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
 	INIT_LIST_HEAD(&new_list->list);
 	mutex_lock(&susfs_mutex_lock_sus_path);
+	list_for_each_entry(cursor, &LH_SUS_PATH_LOOP, list) {
+		if (!strcmp(cursor->target_pathname, info.target_pathname)) {
+			mutex_unlock(&susfs_mutex_lock_sus_path);
+			kfree(new_list);
+			SUSFS_LOGI("target_pathname: '%s' is already in LH_SUS_PATH_LOOP\n",
+					info.target_pathname);
+			info.err = 0;
+			goto out_copy_to_user;
+		}
+		loop_count++;
+	}
+	if (loop_count >= SUSFS_SUS_PATH_LOOP_MAX) {
+		mutex_unlock(&susfs_mutex_lock_sus_path);
+		kfree(new_list);
+		SUSFS_LOGE("LH_SUS_PATH_LOOP is full (%d entries)\n", loop_count);
+		info.err = -ENOSPC;
+		goto out_copy_to_user;
+	}
 	list_add_tail_rcu(&new_list->list, &LH_SUS_PATH_LOOP);
 	mutex_unlock(&susfs_mutex_lock_sus_path);
 	SUSFS_LOGI("target_pathname: '%s', is successfully added to LH_SUS_PATH_LOOP\n", new_list->target_pathname);
@@ -1647,6 +1668,23 @@ static DEFINE_MUTEX(susfs_mutex_lock_open_redirect);
 static DEFINE_HASHTABLE(OPEN_REDIRECT_HLIST, 14);
 DEFINE_SRCU(susfs_srcu_open_redirect);
 
+/* Caller must hold susfs_mutex_lock_open_redirect. */
+static void susfs_open_redirect_clear_flag_if_unused(struct inode *inode)
+{
+	struct st_susfs_open_redirect_hlist *entry;
+	int bkt;
+
+	if (!inode || !inode->i_mapping)
+		return;
+
+	hash_for_each(OPEN_REDIRECT_HLIST, bkt, entry, node) {
+		if (entry->target_ino == inode->i_ino &&
+		    entry->target_dev == inode->i_sb->s_dev)
+			return;
+	}
+	clear_bit(AS_FLAGS_OPEN_REDIRECT, &inode->i_mapping->flags);
+}
+
 void susfs_add_open_redirect(void __user **user_info) {
 	struct st_susfs_open_redirect info = {0};
 	struct st_susfs_open_redirect_hlist *new_entry_target, *new_entry_redirected, *tmp_entry_target, *tmp_entry_redirected;
@@ -1658,6 +1696,7 @@ void susfs_add_open_redirect(void __user **user_info) {
 	bool is_second_dup_found = false;
 	dev_t old_redirected_dev = 0;
 	char old_target_pathname[SUSFS_MAX_LEN_PATHNAME];
+	char old_redirected_pathname[SUSFS_MAX_LEN_PATHNAME] = {0};
 
 	if (copy_from_user(&info, (struct st_susfs_open_redirect __user*)*user_info, sizeof(info))) {
 		info.err = -EFAULT;
@@ -1783,6 +1822,8 @@ void susfs_add_open_redirect(void __user **user_info) {
 			old_redirected_dev = tmp_entry_target->redirected_dev;
 			strscpy(old_target_pathname, tmp_entry_target->info.target_pathname,
 				sizeof(old_target_pathname));
+			strscpy(old_redirected_pathname, tmp_entry_target->info.redirected_pathname,
+				sizeof(old_redirected_pathname));
 			hash_del_rcu(&tmp_entry_target->node);
 			break;
 		}
@@ -1807,6 +1848,22 @@ void susfs_add_open_redirect(void __user **user_info) {
 		// we need to mark both target and redirected path inode just for spoofing readlink as well
 		set_bit(AS_FLAGS_OPEN_REDIRECT, &redirected_inode->i_mapping->flags);
 		set_bit(AS_FLAGS_OPEN_REDIRECT, &target_inode->i_mapping->flags);
+		if (is_first_dup_found) {
+			struct path old_path;
+			struct inode *old_inode;
+
+			if (!kern_path(old_target_pathname, 0, &old_path)) {
+				old_inode = d_backing_inode(old_path.dentry);
+				susfs_open_redirect_clear_flag_if_unused(old_inode);
+				path_put(&old_path);
+			}
+			if (old_redirected_pathname[0] &&
+			    !kern_path(old_redirected_pathname, 0, &old_path)) {
+				old_inode = d_backing_inode(old_path.dentry);
+				susfs_open_redirect_clear_flag_if_unused(old_inode);
+				path_put(&old_path);
+			}
+		}
 		mutex_unlock(&susfs_mutex_lock_open_redirect);
 		synchronize_srcu(&susfs_srcu_open_redirect);
 		if (is_second_dup_found)

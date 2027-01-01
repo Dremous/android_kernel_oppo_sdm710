@@ -31,20 +31,26 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/toolchains
-          key: op46b1-toolchains-clang-r536225-gcc49-v2
+          key: op46b1-toolchains-clang-r536225-gcc49-v3
 
       - name: Download toolchains
         if: steps.cache-toolchains.outputs.cache-hit != 'true'
         run: |
           set -eux
+          CLANG_COMMIT=70a12c4fe88940ab2b0e6d763492dffa2f07e15a
+          CLANG_SHA256=08b0fac0ff70bad004dbb0848e268924561f32d9a261091b754c20702a20b997
+          GCC_COMMIT=5e030eafe024784a73cdf47e6936ac0dbfc763dc
+          GCC_SHA256=ac0b90a52207fd3aa7a414be51c181fc0e4e6dd29c2cd05d9cca82cbcb4e7402
           mkdir -p "$RUNNER_TEMP/toolchains/clang" "$RUNNER_TEMP/toolchains/gcc64"
-          curl -L --retry 5 --retry-delay 3 \
+          curl -fsSL --retry 5 --retry-delay 3 \
             -o "$RUNNER_TEMP/clang.tar.gz" \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r536225.tar.gz"
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${CLANG_COMMIT}/clang-r536225.tar.gz"
+          echo "${CLANG_SHA256}  $RUNNER_TEMP/clang.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/clang.tar.gz" -C "$RUNNER_TEMP/toolchains/clang"
-          curl -L --retry 5 --retry-delay 3 \
+          curl -fsSL --retry 5 --retry-delay 3 \
             -o "$RUNNER_TEMP/gcc64.tar.gz" \
-            "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/archive/refs/heads/lineage-19.1.tar.gz"
+            "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/archive/${GCC_COMMIT}.tar.gz"
+          echo "${GCC_SHA256}  $RUNNER_TEMP/gcc64.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gcc64.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/toolchains/gcc64"
           rm -f "$RUNNER_TEMP"/*.tar.gz
 
@@ -61,9 +67,11 @@ jobs:
           set -eux
           rm -rf "$RUNNER_TEMP/toolchains/kpimg-gcc"
           mkdir -p "$RUNNER_TEMP/toolchains/kpimg-gcc"
-          curl -L --retry 5 --retry-delay 3 \
+          ARM_GNU_SHA256=62d66e0ad7bd7f2a183d236ee301a5c73c737c886c7944aa4f39415aab528daf
+          curl -fsSL --retry 5 --retry-delay 3 \
             -o "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz" \
             "https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz"
+          echo "${ARM_GNU_SHA256}  $RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz" \
             --strip-components=1 -C "$RUNNER_TEMP/toolchains/kpimg-gcc"
           rm -f "$RUNNER_TEMP/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz"
@@ -138,9 +146,11 @@ jobs:
           set -eux
           SUKISU_PATCH_COMMIT=4ee085a39e3c95e44c9cac7af040e83bf926e6fa
           KPIMG_COMMIT=1c5b608916357ac86a94cc736e235db1fac4a29d
-          curl -L --retry 5 --retry-delay 3 \
+          KPTOOLS_SHA256=a6b912ca964d35427d7fbcd87273abac604970e9746fa0613362be971f07259d
+          curl -fsSL --retry 5 --retry-delay 3 \
             -o kptools-linux \
             "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU_patch/${SUKISU_PATCH_COMMIT}/kpm/kptools-linux"
+          echo "${KPTOOLS_SHA256}  kptools-linux" | sha256sum -c -
           chmod +x kptools-linux
 
           # Build kpimg from the SukiSU-Nova KernelPatch fork (it carries the

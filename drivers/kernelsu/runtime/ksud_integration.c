@@ -81,6 +81,8 @@ const size_t ksu_rc_len = sizeof(KERNEL_SU_RC) - 1;
 static char *module_rc_buf;
 static size_t module_rc_len = 0;
 static ssize_t module_rc_pos;
+static bool module_rc_loaded;
+static bool module_rc_len_probed;
 
 static struct file *open_module_rc(const char **chosen_path)
 {
@@ -105,18 +107,20 @@ static struct file *open_module_rc(const char **chosen_path)
 
 static void load_module_rc_once(void)
 {
-	static bool loaded = false;
 	struct file *f;
 	const char *path = NULL;
 	loff_t pos = 0;
 	ssize_t r;
 	size_t fsize;
+	loff_t fsize_l;
 	const struct cred *old_cred;
 
-	if (loaded)
+	if (module_rc_loaded)
 		return;
-	loaded = true;
- 
+	module_rc_loaded = true;
+	/* Drop the fstat-only length hint until the real buffer is ready. */
+	module_rc_len = 0;
+
 	old_cred = override_creds(ksu_cred);
 
 	f = open_module_rc(&path);
@@ -130,11 +134,14 @@ static void load_module_rc_once(void)
 		goto out_close_file;
 	}
 
-	fsize = i_size_read(file_inode(f));
-	if (fsize == 0) {
+	fsize_l = i_size_read(file_inode(f));
+	if (fsize_l <= 0) {
 		pr_warn("module rc: skip empty module rc\n");
 		goto out_close_file;
 	}
+	fsize = (size_t)fsize_l;
+	if (fsize > MODULE_RC_MAX)
+		fsize = MODULE_RC_MAX;
 
 	module_rc_buf = kvmalloc(fsize, GFP_KERNEL);
 	if (!module_rc_buf) {
@@ -143,11 +150,12 @@ static void load_module_rc_once(void)
 	}
 
 	r = kernel_read(f, module_rc_buf, fsize, &pos);
- 
+
 	if (r <= 0) {
 		pr_err("module rc: read failed: %zd\n", r);
 		kvfree(module_rc_buf);
 		module_rc_buf = NULL;
+		module_rc_len = 0;
 		goto out_close_file;
 	}
 
@@ -170,11 +178,10 @@ static void free_module_rc(void)
 
 static noinline void set_module_rc_len_vfs()
 {
-	static bool loaded = false;
-	if (loaded)
+	if (module_rc_len_probed || module_rc_loaded)
 		return;
 
-	loaded = true;
+	module_rc_len_probed = true;
 
 	struct path path;
 
@@ -211,14 +218,16 @@ static ssize_t read_proxy(struct file *file, char __user *buf, size_t count, lof
 	size_t append_count;
 	if (ksu_rc_pos && ksu_rc_pos < ksu_rc_len)
 		goto append_ksu_rc;
-	if (ksu_rc_pos >= ksu_rc_len && module_rc_pos < module_rc_len)
+	if (ksu_rc_pos >= ksu_rc_len && module_rc_buf &&
+	    module_rc_pos < module_rc_len)
 		goto append_module_rc;
 
 	ret = orig_read(file, buf, count, pos);
 	if (ret != 0) {
 		return ret;
 	}
-	if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len) {
+	if (ksu_rc_pos >= ksu_rc_len &&
+	    (!module_rc_buf || module_rc_pos >= module_rc_len)) {
 		return ret;
 	}
 	pr_info("read_proxy: orig read finished, start append rc\n");
@@ -241,7 +250,7 @@ append_ksu_rc:
 	}
 
 append_module_rc:
-	if (module_rc_pos < module_rc_len && (size_t)ret < count) {
+	if (module_rc_buf && module_rc_pos < module_rc_len && (size_t)ret < count) {
 		append_count = module_rc_len - module_rc_pos;
 		if (append_count > count - ret)
 			append_count = count - ret;
@@ -268,14 +277,16 @@ static ssize_t read_iter_proxy(struct kiocb *iocb, struct iov_iter *to)
 	size_t append_count;
 	if (ksu_rc_pos && ksu_rc_pos < ksu_rc_len)
 		goto append_ksu_rc;
-	if (ksu_rc_pos >= ksu_rc_len && module_rc_pos < module_rc_len)
+	if (ksu_rc_pos >= ksu_rc_len && module_rc_buf &&
+	    module_rc_pos < module_rc_len)
 		goto append_module_rc;
 
 	ret = orig_read_iter(iocb, to);
 	if (ret != 0) {
 		return ret;
 	}
-	if (ksu_rc_pos >= ksu_rc_len && module_rc_pos >= module_rc_len) {
+	if (ksu_rc_pos >= ksu_rc_len &&
+	    (!module_rc_buf || module_rc_pos >= module_rc_len)) {
 		return ret;
 	}
 	pr_info("read_iter_proxy: orig read finished, start append rc\n");
@@ -297,7 +308,7 @@ append_ksu_rc:
 	}
 
 append_module_rc:
-	if (module_rc_pos < module_rc_len) {
+	if (module_rc_buf && module_rc_pos < module_rc_len) {
 		append_count = copy_to_iter(module_rc_buf + module_rc_pos, module_rc_len - module_rc_pos, to);
 		if (!append_count) {
 			pr_info("read_iter_proxy: module append error, appended %zd\n", module_rc_pos);
@@ -593,23 +604,15 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 	static int vol_up_cnt = 0;
 	static int vol_down_cnt = 0;
 
-	if (!value)
+	if (type != EV_KEY || value != 1)
 		return;
-	
-	if (type != EV_KEY)
-		return;
-	
-	if (code == KEY_VOLUMEDOWN) {
+
+	if (code == KEY_VOLUMEDOWN)
 		vol_down_cnt++;
-		pr_info("KEY_VOLUMEDOWN press detected!\n");
-	}
-
-	if (code == KEY_VOLUMEUP) {
+	else if (code == KEY_VOLUMEUP)
 		vol_up_cnt++;
-		pr_info("KEY_VOLUMEUP press detected!\n");
-	}
-
-	pr_info("volume_pressed_count: vol_up: %d vol_down: %d\n", vol_up_cnt, vol_down_cnt);
+	else
+		return;
 
 	/*
 	 * on upstream we call stop_input_hook() here but this is causing issues
@@ -618,7 +621,9 @@ static void vol_detector_event(struct input_handle *handle, unsigned int type, u
 	 * since unregging is done anyway on ksu_is_safe_mode() or on_post_fs_data() we just dont bother.
 	 *
 	 */
-	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT || vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT) {
+	if (!safe_mode_flag &&
+	    (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT ||
+	     vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT)) {
 		pr_info("volume keys pressed max times, safe mode detected!\n");
 		safe_mode_flag = true;
 	}
@@ -634,25 +639,22 @@ int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *v
 	static int vol_up_cnt = 0;
 	static int vol_down_cnt = 0;
 
-	if (!type || !code || !value || !*value)
+	if (!type || !code || !value || *value != 1)
 		return 0;
 
 	if (*type != EV_KEY)
 		return 0;
 
-	if (*code == KEY_VOLUMEDOWN) {
+	if (*code == KEY_VOLUMEDOWN)
 		vol_down_cnt++;
-		pr_info("KEY_VOLUMEDOWN press detected!\n");
-	}
-
-	if (*code == KEY_VOLUMEUP) {
+	else if (*code == KEY_VOLUMEUP)
 		vol_up_cnt++;
-		pr_info("KEY_VOLUMEUP press detected!\n");
-	}
+	else
+		return 0;
 
-	pr_info("volume_pressed_count: vol_up: %d vol_down: %d\n", vol_up_cnt, vol_down_cnt);
-
-	if (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT || vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT) {
+	if (!safe_mode_flag &&
+	    (vol_up_cnt >= VOLUME_PRESS_THRESHOLD_COUNT ||
+	     vol_down_cnt >= VOLUME_PRESS_THRESHOLD_COUNT)) {
 		pr_info("volume keys pressed max times, safe mode detected!\n");
 		safe_mode_flag = true;
 	}

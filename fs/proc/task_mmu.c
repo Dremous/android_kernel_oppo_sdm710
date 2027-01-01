@@ -396,6 +396,10 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 
 	if (file) {
 		struct inode *inode = file_inode(vma->vm_file);
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+		if (SUSFS_IS_INODE_SUS_MAP(inode))
+			return;
+#endif
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 		if (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {
 			char *spoofed_redirected_name = NULL;
@@ -417,10 +421,6 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 			}
 			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
 		}
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-		if (SUSFS_IS_INODE_SUS_MAP(inode))
-			return;
 #endif
 		dev = inode->i_sb->s_dev;
 		ino = inode->i_ino;
