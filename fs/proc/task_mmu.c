@@ -2150,6 +2150,11 @@ static int show_numa_map(struct seq_file *m, void *v, int is_pid)
 	if (!mm)
 		return 0;
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	if (vma_is_sus_map(vma))
+		return 0;
+#endif
+
 	/* Ensure we start with an empty set of numa_maps statistics. */
 	memset(md, 0, sizeof(*md));
 

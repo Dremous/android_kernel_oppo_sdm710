@@ -6,6 +6,7 @@
 #include <linux/printk.h>
 #include <linux/namei.h>
 #include <linux/list.h>
+#include <linux/init.h>
 #include <linux/init_task.h>
 #include <linux/mutex.h>
 #include <linux/seqlock.h>
@@ -554,6 +555,12 @@ struct susfs_sus_path_uid_filter_bitmap {
 static struct susfs_sus_path_uid_filter_bitmap __rcu *sus_path_uid_filter_bitmap;
 static DEFINE_MUTEX(susfs_mutex_lock_sus_path_uid_filter);
 /*
+ * Incremented whenever susfs_sus_path_app_strings is replaced, so a worker
+ * that snapshotted an older generation cannot overwrite a newer setting.
+ * Protected by susfs_mutex_lock_sus_path_uid_filter.
+ */
+static u64 susfs_sus_path_uid_filter_gen;
+/*
  * The app package names of the apps that are currently allowed to see
  * the added sus paths. They are stored so that the uids of the apps can
  * be resolved again whenever the apps are installed or uninstalled,
@@ -835,6 +842,7 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
 	kvfree(susfs_sus_path_app_strings);
 	susfs_sus_path_app_strings = new_app_strings;
 	new_app_strings = NULL;
+	susfs_sus_path_uid_filter_gen++;
 	if (!is_uid_filter_set_before)
 		is_uid_filter_set_before = true;
 	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
@@ -871,6 +879,7 @@ static int susfs_sus_path_app_strings_worker(void *data) {
 	struct cred *orig_cred = NULL;
 	char *app_strings = NULL;
 	size_t app_str_len = 0;
+	u64 snapshot_gen = 0;
 	int ret = 0;
 
 	/*
@@ -891,8 +900,10 @@ static int susfs_sus_path_app_strings_worker(void *data) {
 #else
 		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
 #endif
-		if (app_strings)
+		if (app_strings) {
 			memcpy(app_strings, susfs_sus_path_app_strings, app_str_len + 1);
+			snapshot_gen = susfs_sus_path_uid_filter_gen;
+		}
 	}
 	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
 
@@ -913,6 +924,12 @@ static int susfs_sus_path_app_strings_worker(void *data) {
 	* the new one, which is then published to the readers.
 	*/
 	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
+	if (susfs_sus_path_uid_filter_gen != snapshot_gen) {
+		/* A newer explicit setting won while we were parsing. */
+		mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+		ret = -EAGAIN;
+		goto out_restore_creds;
+	}
 	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
 	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
 	new_bitmap = NULL;
@@ -1734,6 +1751,7 @@ void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m) {
 	char *buf = (char *)kmalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);
 
 	if (!buf) {
+		seq_printf(m, "%s\n", saved_command_line);
 		return;
 	}
 	do {
@@ -1741,6 +1759,7 @@ void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m) {
 		strscpy(buf, fake_cmdline_or_bootconfig, SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE);
 	} while (read_seqretry(&susfs_fake_cmdline_or_bootconfig_seqlock, seq));
 	seq_puts(m, buf);
+	seq_putc(m, '\n');
 	kfree(buf);
 }
 #endif
@@ -1777,8 +1796,11 @@ void susfs_add_open_redirect(void __user **user_info) {
 	struct inode *target_inode, *redirected_inode;
 	bool is_first_dup_found = false;
 	bool is_second_dup_found = false;
-	dev_t old_redirected_dev = 0;
-	char old_target_pathname[SUSFS_MAX_LEN_PATHNAME];
+	unsigned long old_target_dev = 0;
+	unsigned long old_redirected_dev = 0;
+	unsigned long old_target_ino = 0;
+	unsigned long old_redirected_ino = 0;
+	char old_target_pathname[SUSFS_MAX_LEN_PATHNAME] = {0};
 	char old_redirected_pathname[SUSFS_MAX_LEN_PATHNAME] = {0};
 
 	if (copy_from_user(&info, (struct st_susfs_open_redirect __user*)*user_info, sizeof(info))) {
@@ -1904,7 +1926,10 @@ void susfs_add_open_redirect(void __user **user_info) {
 				goto out_path_put_target_path;
 			}
 			is_first_dup_found = true;
+			old_target_dev = tmp_entry_target->target_dev;
+			old_target_ino = tmp_entry_target->target_ino;
 			old_redirected_dev = tmp_entry_target->redirected_dev;
+			old_redirected_ino = tmp_entry_target->redirected_ino;
 			strscpy(old_target_pathname, tmp_entry_target->info.target_pathname,
 				sizeof(old_target_pathname));
 			strscpy(old_redirected_pathname, tmp_entry_target->info.redirected_pathname,
@@ -1918,10 +1943,30 @@ void susfs_add_open_redirect(void __user **user_info) {
 		hash_for_each_safe(OPEN_REDIRECT_HLIST, bkt, tmp_hlist_node, tmp_entry_redirected, node) {
 			if (tmp_entry_redirected->reversed_lookup_only &&
 			    tmp_entry_redirected->target_dev == old_redirected_dev &&
+			    tmp_entry_redirected->target_ino == old_redirected_ino &&
+			    tmp_entry_redirected->redirected_dev == old_target_dev &&
+			    tmp_entry_redirected->redirected_ino == old_target_ino &&
 			    !strcmp(tmp_entry_redirected->info.redirected_pathname, old_target_pathname)) {
 				is_second_dup_found = true;
 				hash_del_rcu(&tmp_entry_redirected->node);
 				break;
+			}
+		}
+		if (!is_second_dup_found) {
+			/*
+			 * Clean up a stale reverse entry left by an older replacement
+			 * even if its recorded path no longer matches the new entry.
+			 */
+			hash_for_each_safe(OPEN_REDIRECT_HLIST, bkt, tmp_hlist_node, tmp_entry_redirected, node) {
+				if (tmp_entry_redirected->reversed_lookup_only &&
+				    tmp_entry_redirected->target_dev == old_redirected_dev &&
+				    tmp_entry_redirected->target_ino == old_redirected_ino &&
+				    tmp_entry_redirected->redirected_dev == old_target_dev &&
+				    tmp_entry_redirected->redirected_ino == old_target_ino) {
+					is_second_dup_found = true;
+					hash_del_rcu(&tmp_entry_redirected->node);
+					break;
+				}
 			}
 		}
 		SUSFS_LOGI("target_pathname: '%s', redirected_pathname: '%s', target_i_ino: '%lu', redirected_i_ino: '%lu', target_s_dev: '%lu', redirected_s_dev: '%lu', uid_scheme: '%d', reversed_lookup_only: %d, spoofed_mnt_id: %d, is successfully added to OPEN_REDIRECT_HLIST\n",
@@ -1937,15 +1982,20 @@ void susfs_add_open_redirect(void __user **user_info) {
 			struct path old_path;
 			struct inode *old_inode;
 
-			if (!kern_path(old_target_pathname, 0, &old_path)) {
+			if (old_target_pathname[0] &&
+			    !kern_path(old_target_pathname, 0, &old_path)) {
 				old_inode = d_backing_inode(old_path.dentry);
-				susfs_open_redirect_clear_flag_if_unused(old_inode);
+				if (old_inode && old_inode->i_ino == old_target_ino &&
+				    (unsigned long)old_inode->i_sb->s_dev == old_target_dev)
+					susfs_open_redirect_clear_flag_if_unused(old_inode);
 				path_put(&old_path);
 			}
 			if (old_redirected_pathname[0] &&
 			    !kern_path(old_redirected_pathname, 0, &old_path)) {
 				old_inode = d_backing_inode(old_path.dentry);
-				susfs_open_redirect_clear_flag_if_unused(old_inode);
+				if (old_inode && old_inode->i_ino == old_redirected_ino &&
+				    (unsigned long)old_inode->i_sb->s_dev == old_redirected_dev)
+					susfs_open_redirect_clear_flag_if_unused(old_inode);
 				path_put(&old_path);
 			}
 		}
@@ -2159,6 +2209,12 @@ struct susfs_priority_uid_filter_bitmap {
 
 static struct susfs_priority_uid_filter_bitmap __rcu *priority_uid_filter_bitmap;
 static DEFINE_MUTEX(susfs_mutex_lock_priority_uid_filter);
+/*
+ * Incremented whenever susfs_priority_app_strings is replaced, so a worker
+ * that snapshotted an older generation cannot overwrite a newer setting.
+ * Protected by susfs_mutex_lock_priority_uid_filter.
+ */
+static u64 susfs_priority_uid_filter_gen;
 /*
  * The app package names of the apps that are currently filtered.
  * They are stored so that the uids of the apps can be resolved again whenever
@@ -2441,6 +2497,7 @@ void susfs_set_priority_uid_filter(void __user **user_info) {
 	kvfree(susfs_priority_app_strings);
 	susfs_priority_app_strings = new_app_strings;
 	new_app_strings = NULL;
+	susfs_priority_uid_filter_gen++;
 	if (!is_uid_filter_set_before)
 		is_uid_filter_set_before = true;
 	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
@@ -2477,6 +2534,7 @@ static int susfs_priority_app_strings_worker(void *data) {
 	struct cred *orig_cred = NULL;
 	char *app_strings = NULL;
 	size_t app_str_len = 0;
+	u64 snapshot_gen = 0;
 	int ret = 0;
 
 	/*
@@ -2497,8 +2555,10 @@ static int susfs_priority_app_strings_worker(void *data) {
 #else
 		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
 #endif
-		if (app_strings)
+		if (app_strings) {
 			memcpy(app_strings, susfs_priority_app_strings, app_str_len + 1);
+			snapshot_gen = susfs_priority_uid_filter_gen;
+		}
 	}
 	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
 
@@ -2519,6 +2579,12 @@ static int susfs_priority_app_strings_worker(void *data) {
 	 * the new one, which is then published to the readers.
 	 */
 	mutex_lock(&susfs_mutex_lock_priority_uid_filter);
+	if (susfs_priority_uid_filter_gen != snapshot_gen) {
+		/* A newer explicit setting won while we were parsing. */
+		mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
+		ret = -EAGAIN;
+		goto out_restore_creds;
+	}
 	old_bitmap = rcu_dereference_protected(priority_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_priority_uid_filter));
 	rcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);
 	new_bitmap = NULL;
