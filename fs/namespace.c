@@ -127,24 +127,113 @@ retry:
 	return res;
 }
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+/*
+ * Mounts cloned with CL_COPY_MNT_NS by a ksu process share the original
+ * mount's mnt_id without allocating a new id from mnt_id_ida. Track how
+ * many mounts still use such an id so the id is only returned to the ida
+ * when the last user (original or clone) is destroyed.
+ */
+struct susfs_shared_mnt_id {
+	struct hlist_node node;
+	int id;
+	unsigned int refs;
+};
+
+#define SUSFS_SHARED_MNT_ID_BUCKETS 16
+static struct hlist_head susfs_shared_mnt_id_table[SUSFS_SHARED_MNT_ID_BUCKETS];
+
+static inline unsigned int susfs_shared_mnt_id_hash(int id)
+{
+	return (unsigned int)id & (SUSFS_SHARED_MNT_ID_BUCKETS - 1);
+}
+
+/* Caller must hold mnt_id_lock. */
+static struct susfs_shared_mnt_id *susfs_shared_mnt_id_find_locked(int id)
+{
+	struct susfs_shared_mnt_id *entry;
+
+	hlist_for_each_entry(entry, &susfs_shared_mnt_id_table[susfs_shared_mnt_id_hash(id)], node) {
+		if (entry->id == id)
+			return entry;
+	}
+	return NULL;
+}
+
+static int susfs_shared_mnt_id_register(int id)
+{
+	struct susfs_shared_mnt_id *entry, *new_entry;
+	unsigned int bucket = susfs_shared_mnt_id_hash(id);
+
+	/* Fast path: the id is already shared, just take a reference. */
+	spin_lock(&mnt_id_lock);
+	entry = susfs_shared_mnt_id_find_locked(id);
+	if (entry) {
+		entry->refs++;
+		spin_unlock(&mnt_id_lock);
+		return 0;
+	}
+	spin_unlock(&mnt_id_lock);
+
+	new_entry = kzalloc(sizeof(*new_entry), GFP_KERNEL);
+	if (!new_entry)
+		return -ENOMEM;
+
+	spin_lock(&mnt_id_lock);
+	entry = susfs_shared_mnt_id_find_locked(id);
+	if (entry) {
+		entry->refs++;
+		spin_unlock(&mnt_id_lock);
+		kfree(new_entry);
+		return 0;
+	}
+
+	new_entry->id = id;
+	new_entry->refs = 2; /* original owner + this clone */
+	hlist_add_head(&new_entry->node, &susfs_shared_mnt_id_table[bucket]);
+	spin_unlock(&mnt_id_lock);
+	return 0;
+}
+#endif
+
 static void mnt_free_id(struct mount *mnt)
 {
-	int id;
+	int id = mnt->mnt_id;
 
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-	/*
-	 * An unshared ksu mount re-uses the old mnt_id directly without going
-	 * through the ida, so there is nothing to give back here.
-	 */
-	if (unlikely(mnt->mnt.mnt_flags & VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT))
+	struct susfs_shared_mnt_id *shared_entry;
+	bool free_shared = false;
+
+	spin_lock(&mnt_id_lock);
+	shared_entry = susfs_shared_mnt_id_find_locked(id);
+	if (shared_entry) {
+		if (--shared_entry->refs) {
+			spin_unlock(&mnt_id_lock);
+			return;
+		}
+		hlist_del(&shared_entry->node);
+		free_shared = true;
+	} else if (unlikely(mnt->mnt.mnt_flags & VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT)) {
+		/*
+		 * An unshared ksu mount that failed before registering the shared
+		 * id still belongs to its original owner; do not return its id.
+		 */
+		spin_unlock(&mnt_id_lock);
 		return;
-#endif
-	id = mnt->mnt_id;
+	}
+	ida_remove(&mnt_id_ida, id);
+	if (mnt_id_start > id)
+		mnt_id_start = id;
+	spin_unlock(&mnt_id_lock);
+	if (free_shared)
+		kfree(shared_entry);
+#else
 	spin_lock(&mnt_id_lock);
 	ida_remove(&mnt_id_ida, id);
 	if (mnt_id_start > id)
 		mnt_id_start = id;
 	spin_unlock(&mnt_id_lock);
+#endif
 }
 
 /*
@@ -1253,6 +1342,18 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 			if (flag & CL_COPY_MNT_NS) {
 				mnt = susfs_alloc_unshare_ksu_vfsmnt(old->mnt_devname,
 						old->mnt_id);
+				if (!mnt)
+					return ERR_PTR(-ENOMEM);
+				if (susfs_shared_mnt_id_register(old->mnt_id)) {
+					/*
+					 * Not registered, so this clone owns no
+					 * reference to old->mnt_id; do not call
+					 * mnt_free_id() here or it could drop the
+					 * original/shared owner's reference.
+					 */
+					free_vfsmnt(mnt);
+					return ERR_PTR(-ENOMEM);
+				}
 				susfs_reused_old_mnt_id = true;
 				goto bypass_orig_alloc;
 			}

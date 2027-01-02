@@ -624,6 +624,7 @@ static int handle_sepolicy_fn(void *data)
 {
 	struct sepol_batch_cursor cursor;
 	int ret = 0;
+	int first_error = 0;
 	u32 cmd_index = 0;
 	int success_cmd_count = 0;
 
@@ -643,6 +644,8 @@ static int handle_sepolicy_fn(void *data)
 
 		ret = sepol_read_cmd_header(&cursor, &header);
 		if (ret < 0) {
+			if (!first_error)
+				first_error = ret;
 			pr_err("sepol: failed to read cmd header #%u.\n", cmd_index);
 			goto out;
 		}
@@ -650,6 +653,8 @@ static int handle_sepolicy_fn(void *data)
 		expected_argc = sepol_expected_argc(header.cmd);
 		if (expected_argc < 0 || expected_argc > KSU_SEPOLICY_MAX_ARGS) {
 			ret = -EINVAL;
+			if (!first_error)
+				first_error = ret;
 			pr_err("sepol: invalid cmd header #%u.\n", cmd_index);
 			goto out;
 		}
@@ -657,15 +662,19 @@ static int handle_sepolicy_fn(void *data)
 		for (arg_index = 0; arg_index < (u32)expected_argc; arg_index++) {
 			ret = sepol_read_string(&cursor, &args[arg_index]);
 			if (ret < 0) {
+				if (!first_error)
+					first_error = ret;
 				pr_err("sepol: failed to read cmd #%u arg #%u.\n", cmd_index, arg_index);
 				goto out;
 			}
 		}
 
 		ret = apply_one_sepolicy_cmd(db, &header, args);
-		if (ret < 0)
+		if (ret < 0) {
+			if (!first_error)
+				first_error = ret;
 			pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
-		else {
+		} else {
 			pr_info("sepol: cmd #%u success, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
 			success_cmd_count++;
 			ksu_add_shit_to_list(header.cmd, args);
@@ -676,7 +685,7 @@ static int handle_sepolicy_fn(void *data)
 
 out:
 	*(int *)(ctx->ctx_success_cmd_count) = success_cmd_count;
-	return ret;
+	return first_error;
 }
 
 int handle_sepolicy(void __user *user_data, u64 data_len)
@@ -714,7 +723,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	if (!lock)
 		goto do_stop_machine;
 
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
+	if (set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()))) {
+		pr_err("sepol: failed to pin current task to the current CPU\n");
+		ret = -EAGAIN;
+		goto out_free;
+	}
 	write_lock(lock);
 	preempt_enable();
 
@@ -729,12 +742,18 @@ do_stop_machine:
 	ret = stop_machine(handle_sepolicy_fn, (void *)&ctx, NULL);
 
 out_done:
-	if (ret)
-		goto out_free;
-
-	smp_mb();
-	reset_avc_cache(get_latest_granting_inc());
-	ret = success_cmd_count;
+	/*
+	 * The legacy policydb is modified in place command by command. Even if
+	 * a later command or the payload parser fails, earlier successful
+	 * commands have already changed the policy, so the AVC cache and the
+	 * policy generation must still be refreshed.
+	 */
+	if (success_cmd_count > 0) {
+		smp_mb();
+		reset_avc_cache(get_latest_granting_inc());
+	}
+	if (!ret)
+		ret = success_cmd_count;
 
 out_free:
 	kvfree(payload);
