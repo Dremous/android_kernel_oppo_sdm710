@@ -2007,6 +2007,16 @@ static inline int should_follow_link(struct nameidata *nd, struct path *link,
 		if (read_seqcount_retry(&link->dentry->d_seq, seq))
 			return -ECHILD;
 	}
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	/*
+	 * Hidden directories are caught by the current-path check in
+	 * link_path_walk(), but a hidden symlink used as an intermediate
+	 * component never becomes nd->path.dentry.  Reject it before following
+	 * its target so the hidden path cannot be traversed indirectly.
+	 */
+	if (inode && susfs_is_inode_sus_path(inode))
+		return -ENOENT;
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	return pick_link(nd, link, inode, seq);
 }
 

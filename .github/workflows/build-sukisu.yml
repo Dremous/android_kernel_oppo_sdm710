@@ -139,6 +139,12 @@ jobs:
             || { echo 'ERROR: SUSFS v2.4.0 symbols were not linked into vmlinux'; exit 1; }
           nm out/vmlinux | grep -q ' susfs_init$' \
             || { echo 'ERROR: SUSFS init hook was not linked into vmlinux'; exit 1; }
+          test -f out/.tmp_ksu_susfs_symbols \
+            || { echo 'ERROR: kallsyms SUSFS hide list was not generated'; exit 1; }
+          grep -qx 'susfs_show_version' out/.tmp_ksu_susfs_symbols \
+            || { echo 'ERROR: susfs_show_version missing from kallsyms hide list'; exit 1; }
+          grep -qx 'susfs_init' out/.tmp_ksu_susfs_symbols \
+            || { echo 'ERROR: susfs_init missing from kallsyms hide list'; exit 1; }
           strings out/vmlinux | grep -Fq 'preinit: runner staged' \
             || { echo 'ERROR: preinit setup was not compiled into vmlinux'; exit 1; }
           strings out/vmlinux | grep -Fq 'preinit: exec runner via ' \

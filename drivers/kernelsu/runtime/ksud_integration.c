@@ -328,9 +328,13 @@ append_module_rc:
 
 static bool is_init_rc(struct file *fp)
 {
-	// we are only interested in `init-like` process
-	// catch generic_init, init
-	if (!strstr(current->comm, "init")) {
+	/*
+	 * Only the real init process may trigger the init.rc hooks.  Matching
+	 * current->comm with strstr(..., "init") is too broad: comm is
+	 * user-controlled and matches unrelated early processes such as
+	 * vendor_init or generic_init.
+	 */
+	if (task_tgid_nr(current) != 1) {
 		return false;
 	}
 
@@ -362,12 +366,11 @@ static noinline void ksu_install_rc_hook(struct file *file)
 	}
 
 	// we only process the first read
-	static bool rc_hooked = false;
-	if (rc_hooked) {
+	static atomic_t rc_hooked = ATOMIC_INIT(0);
+	if (atomic_cmpxchg(&rc_hooked, 0, 1) != 0) {
 		// we don't need these hooks, unregister it!
 		return;
 	}
-	rc_hooked = true;
 	stop_init_rc_hook();
 
 	// since we already have domains, selinux is initialized, we can apply rules and shit

@@ -192,6 +192,7 @@ kallsyms()
 		local ksu_counts="${objtree}/.tmp_ksu_susfs_symbol_counts"
 		local ksu_symlist="${objtree}/.tmp_ksu_susfs_symbols"
 		local ksu_obj="${objtree}/drivers/kernelsu/built-in.o"
+		local susfs_obj="${objtree}/fs/susfs.o"
 
 		if [ ! -f "${ksu_obj}" ]; then
 			ksu_obj="${objtree}/drivers/kernelsu/kernelsu.o"
@@ -200,9 +201,18 @@ kallsyms()
 			echo >&2 "ERROR: missing KSU object for symbol hiding"
 			exit 1
 		fi
-		${NM} -n "${ksu_obj}" | awk 'NF >= 3 { print $3 }' | sort -u > "${ksu_all}"
+		if [ ! -f "${susfs_obj}" ]; then
+			echo >&2 "ERROR: missing SUSFS object for symbol hiding"
+			exit 1
+		fi
+		# SUSFS core symbols live in fs/susfs.o; collect both KSU and SUSFS
+		# defined symbols so kallsyms hides the whole integration.
+		{
+			${NM} -n --defined-only "${ksu_obj}" | awk 'NF >= 3 { print $3 }'
+			${NM} -n --defined-only "${susfs_obj}" | awk 'NF >= 3 { print $3 }'
+		} | sort -u > "${ksu_all}"
 		if [ ! -s "${ksu_all}" ]; then
-			echo >&2 "ERROR: empty KSU symbol list generated from ${ksu_obj}"
+			echo >&2 "ERROR: empty KSU/SUSFS symbol list generated from ${ksu_obj} and ${susfs_obj}"
 			exit 1
 		fi
 		# Only hide symbols that appear exactly once in the final link, so a
@@ -214,7 +224,7 @@ kallsyms()
 		awk 'NR == FNR { count[$1] = $2; next } count[$0] == 1 { print $0 }' \
 			"${ksu_counts}" "${ksu_all}" > "${ksu_symlist}"
 		if [ ! -s "${ksu_symlist}" ]; then
-			echo >&2 "ERROR: no unique KSU symbols to hide (generated from ${ksu_obj})"
+			echo >&2 "ERROR: no unique KSU/SUSFS symbols to hide (generated from ${ksu_obj} and ${susfs_obj})"
 			exit 1
 		fi
 		kallsymopt="${kallsymopt} --ksu-susfs-symbol-hide --ksu-susfs-symbol-list=${ksu_symlist}"

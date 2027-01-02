@@ -1135,45 +1135,75 @@ static bool susfs_sus_kstat_key_has_other_entry(
 	return false;
 }
 
+struct susfs_sus_kstat_clear_arg {
+	unsigned long target_ino;
+	unsigned long target_dev;
+	struct inode *inode;
+};
+
+static void susfs_find_old_sus_kstat_inode(struct super_block *sb, void *data)
+{
+	struct susfs_sus_kstat_clear_arg *arg = data;
+
+	if (arg->inode || (unsigned long)sb->s_dev != arg->target_dev)
+		return;
+	arg->inode = ilookup(sb, arg->target_ino);
+}
+
 static void susfs_clear_old_sus_kstat_flag(const char *target_pathname,
 					   bool old_is_fuse, unsigned long old_ino,
 					   unsigned long old_dev)
 {
 	struct path path;
 	struct inode *new_inode;
-	struct inode *old_inode;
+	struct inode *old_inode = NULL;
 	struct super_block *sb = NULL;
+	struct susfs_sus_kstat_clear_arg arg;
 
-	if (kern_path(target_pathname, 0, &path))
-		return;
+	/*
+	 * Fast path: the old path still resolves to the same superblock.  This
+	 * is the common update case where the pathname was replaced in place.
+	 */
+	if (!kern_path(target_pathname, 0, &path)) {
+		new_inode = d_backing_inode(path.dentry);
+		if (new_inode) {
+			if (old_is_fuse) {
+				struct fuse_inode *fi = NULL;
 
-	new_inode = d_backing_inode(path.dentry);
-	if (!new_inode)
-		goto out_path_put;
-
-	if (old_is_fuse) {
-		struct fuse_inode *fi = NULL;
-
-		if (new_inode->i_sb->s_magic == FUSE_SUPER_MAGIC)
-			fi = get_fuse_inode(new_inode);
-		if (fi && fi->inode.i_sb && fi->inode.i_sb->s_dev == old_dev)
-			sb = fi->inode.i_sb;
-	} else if (new_inode->i_sb && new_inode->i_sb->s_dev == old_dev) {
-		sb = new_inode->i_sb;
-	}
-
-	if (sb) {
-		old_inode = ilookup(sb, old_ino);
-		if (old_inode) {
-			if (old_inode->i_mapping)
-				clear_bit(AS_FLAGS_SUS_KSTAT,
-					  &old_inode->i_mapping->flags);
-			iput(old_inode);
+				if (new_inode->i_sb->s_magic == FUSE_SUPER_MAGIC)
+					fi = get_fuse_inode(new_inode);
+				if (fi && fi->inode.i_sb &&
+				    (unsigned long)fi->inode.i_sb->s_dev == old_dev)
+					sb = fi->inode.i_sb;
+			} else if (new_inode->i_sb &&
+				   (unsigned long)new_inode->i_sb->s_dev == old_dev) {
+				sb = new_inode->i_sb;
+			}
 		}
+		if (sb)
+			old_inode = ilookup(sb, old_ino);
+		path_put(&path);
 	}
 
-out_path_put:
-	path_put(&path);
+	/*
+	 * The old path may have been removed, renamed, covered by a mount from
+	 * another filesystem, or otherwise no longer resolve to the old
+	 * superblock.  Fall back to looking up the old inode by (dev, ino) so
+	 * the stale AS_FLAGS_SUS_KSTAT bit is not left behind on a live inode.
+	 */
+	if (!old_inode) {
+		arg.target_ino = old_ino;
+		arg.target_dev = old_dev;
+		arg.inode = NULL;
+		iterate_supers(susfs_find_old_sus_kstat_inode, &arg);
+		old_inode = arg.inode;
+	}
+
+	if (old_inode) {
+		if (old_inode->i_mapping)
+			clear_bit(AS_FLAGS_SUS_KSTAT, &old_inode->i_mapping->flags);
+		iput(old_inode);
+	}
 }
 
 void susfs_add_sus_kstat(void __user **user_info) {
